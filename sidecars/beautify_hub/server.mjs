@@ -1806,6 +1806,7 @@ function handleInvoke(payload = {}) {
     return thoughtTranslator.translate(payload.text || '', curSettings, {
       force: Boolean(payload.force),
       modeOverride: typeof payload.modeOverride === 'string' ? payload.modeOverride : '',
+      targetLang: typeof payload.targetLang === 'string' ? payload.targetLang : '',
     }).then(data => ({
       replyId: payload.replyId || '',
       data,
@@ -2046,6 +2047,7 @@ if (isMain) {
       if (typeof data?.thoughtTranslateAiDisableThinking === 'boolean') patch.thoughtTranslateAiDisableThinking = data.thoughtTranslateAiDisableThinking;
       if (typeof data?.thoughtTranslateStreamPolicy === 'string') patch.thoughtTranslateStreamPolicy = data.thoughtTranslateStreamPolicy;
       if (typeof data?.thoughtTranslateKeepAfterDone === 'boolean') patch.thoughtTranslateKeepAfterDone = data.thoughtTranslateKeepAfterDone;
+      if (typeof data?.thoughtTranslateMtProvider === 'string') patch.thoughtTranslateMtProvider = data.thoughtTranslateMtProvider;
       const curBefore = settingsStore.read();
       const targetBaseUrl = typeof patch.thoughtTranslateAiBaseUrl === 'string'
         ? patch.thoughtTranslateAiBaseUrl
@@ -2077,11 +2079,12 @@ if (isMain) {
         ...(typeof data?.thoughtTranslateAiStyle === 'string' ? { thoughtTranslateAiStyle: data.thoughtTranslateAiStyle } : {}),
         ...(typeof data?.thoughtTranslateAiFallback === 'boolean' ? { thoughtTranslateAiFallback: data.thoughtTranslateAiFallback } : {}),
         ...(typeof data?.thoughtTranslateAiDisableThinking === 'boolean' ? { thoughtTranslateAiDisableThinking: data.thoughtTranslateAiDisableThinking } : {}),
+        ...(typeof data?.thoughtTranslateMtProvider === 'string' ? { thoughtTranslateMtProvider: data.thoughtTranslateMtProvider } : {}),
       };
       if (typeof data?.apiKey === 'string' && data.apiKey.trim()) {
         thoughtTranslator.saveApiKey(data.apiKey.trim(), testSettings.thoughtTranslateAiBaseUrl || '');
       }
-      const res = await thoughtTranslator.testTranslation(testSettings, data?.sampleText || '');
+      const res = await thoughtTranslator.testTranslation(testSettings, data?.sampleText || '', typeof data?.targetLang === 'string' ? data.targetLang : '');
       return {
         ...res,
         thoughtTranslate: thoughtTranslator.getPublicStatus(testSettings),

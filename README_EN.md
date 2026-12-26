@@ -26,6 +26,9 @@
   - Integrates `smart-matrix` per-turn routing (`ext_subagent_router.mjs`) while preserving local reasoning effort and unified naming.
 - **🌐 Dual-Mode Thought-Chain Translator (PR #26)**:
   - Adds `thought_translator.mjs` supporting both the Live Thought Chain card and native collapsible thinking blocks (machine / AI modes, translated / bilingual / raw view, streaming policy & multi-language targets).
+  - Machine translation now uses Microsoft Edge Bing (`edge.microsoft.com/translate/translatetext`, one POST JSON request without token scraping) as the primary route and Google GTX POST form as fallback, up to 4000 chars per request (measured 230–550ms); code blocks and inline code are protected with `[[TAGn]]` placeholders and routes fall back when a placeholder is lost.
+  - Live translation is fragment-based: only new or changed paragraphs are translated and cached per fragment instead of resending the whole thought each tick; finished paragraphs update immediately while the unfinished tail stays original; AI hybrid mode shows a per-fragment machine preview first and AI-polishes each fragment after a pause or on completion.
+  - Translations persist to `thought-translator-cache.json` (atomic writes, reused after restart); adds a default Faithful Translation AI style, `auto` target language following the UI locale, and a Machine Channel selector (Auto / Bing Edge / Google).
 - **📊 Per-Conversation & Daily Weekly Quota Ledger (PR #27)**:
   - Persists weekly pool snapshots (`quota-ledger.json` with Windows atomic-write fallback), attributing measured drops and residual estimates by `costUsd` weight to days and conversations across Quick Studio, 14-day chart, heatmap, and All Sessions sorting.
 - **💰 Gemini Helium/4 Pricing Fix & Fork Session Deduplication (Fixes #30)**:
@@ -214,18 +217,26 @@ For first-time setup:
 
 **Windows (PowerShell):**
 ```powershell
-git clone https://github.com/hongyanmo/agy-beautify.git "$env:USERPROFILE\.gemini\config\plugins\agy-beautify"
+git clone https://github.com/DreamsTOF/agy-beautify.git "$env:USERPROFILE\.gemini\config\plugins\agy-beautify"
+```
+Or run the bundled one-click installer (backs up an existing install, verifies `plugin.json`, supports git / local folder / zip):
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+# or install from the zip
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Source .\agy-beautify-v2.3.4-translator-fix.zip
 ```
 
 **macOS / Linux:**
 ```bash
-git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins/agy-beautify
+git clone https://github.com/DreamsTOF/agy-beautify.git ~/.gemini/config/plugins/agy-beautify
+# or use the installer
+bash install.sh
 ```
 
 ### Option 2: Release ZIP
 
-1. Download **`agy-beautify-v2.2.1.zip`** from **Releases**.
-2. Extract into `~/.gemini/config/plugins/` so `plugin.json` lives at `~/.gemini/config/plugins/agy-beautify/plugin.json`.
+1. Download / extract `agy-beautify-v2.3.4-translator-fix.zip` (or keep the zip).
+2. Run `install.ps1` (Windows) or `install.sh` (macOS / Linux); it installs into the Antigravity plugins directory and verifies `plugin.json`.
 3. Enable **AGY Beautify** in Antigravity's **Customizations / Plugins** panel and customize your modules in the Welcome Wizard.
 
 ## Tests

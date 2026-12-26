@@ -931,11 +931,20 @@ export function createSidebarHtml() {
             <button type="button" data-trstream="realtime">实时直调</button>
             <button type="button" data-trstream="settled">停顿再译</button>
           </div>
-          <div class="sub-txt" style="margin-top:3px;font-size:10.5px;">混合流式：AI 模式下边出边用机翻秒出预览，停顿或结束后再用 AI 一次性精修，兼顾速度与省 Token。</div>
+          <div class="sub-txt" style="margin-top:3px;font-size:10.5px;">混合流式：只翻译完整段落并按片段缓存；AI 模式下先用机翻秒出预览，停顿或结束后再用 AI 精修。</div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+          <span class="sub-txt">机翻通道</span>
+          <select id="selThoughtTrMtProvider" style="padding:5px 8px;border-radius:8px;border:1px solid var(--agy-border);background:var(--agy-select-bg);color:var(--agy-text);font-size:11.5px;outline:none;">
+            <option value="auto">自动（Bing → Google）</option>
+            <option value="bing">Bing Edge</option>
+            <option value="google">Google</option>
+          </select>
         </div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
           <span class="sub-txt">目标语言</span>
           <select id="selThoughtTrLang" style="padding:5px 8px;border-radius:8px;border:1px solid var(--agy-border);background:var(--agy-select-bg);color:var(--agy-text);font-size:11.5px;outline:none;">
+            <option value="auto">跟随界面语言 (auto)</option>
             <option value="zh-CN">简体中文 (zh-CN)</option>
             <option value="zh-TW">繁體中文 (zh-TW)</option>
             <option value="en">English (en)</option>
@@ -984,6 +993,7 @@ export function createSidebarHtml() {
             <div>
               <div class="sub-txt" style="margin-bottom:4px;">AI 润色风格</div>
               <div class="seg" id="segThoughtTrStyle">
+                <button type="button" data-trstyle="faithful">忠实直译</button>
                 <button type="button" data-trstyle="technical">工程手稿</button>
                 <button type="button" data-trstyle="concise">精简摘要</button>
               </div>
@@ -998,7 +1008,7 @@ export function createSidebarHtml() {
             <div class="toggle-row" style="padding:4px 0;">
               <div>
                 <div class="toggle-title" style="font-size:12px;">AI 失败时自动降级免费机翻</div>
-                <div class="toggle-sub">未填 Key、限流或超时时自动切换 Google / Bing 机翻</div>
+                <div class="toggle-sub">未填 Key、限流或超时时自动切换 Bing Edge / Google 机翻</div>
               </div>
               <input type="checkbox" id="chkThoughtTrFallback" />
             </div>
@@ -1011,7 +1021,7 @@ export function createSidebarHtml() {
           <button type="button" class="btn" id="btnThoughtTrTest">🧪 测试当前引擎</button>
           <button type="button" class="btn" id="btnThoughtTrClearCache">🧹 清空翻译缓存</button>
         </div>
-        <div class="sub-txt" id="thoughtTrCacheHint" style="margin-top:6px;">内存译文缓存：0 条 / 0 段（仅存内存，重启自动清零）</div>
+        <div class="sub-txt" id="thoughtTrCacheHint" style="margin-top:6px;">译文缓存：0 条 / 0 段（内存 + 磁盘持久化，重启自动复用）</div>
         <div id="thoughtTrTestOut" class="sub-txt" style="display:none;margin-top:7px;padding:7px 9px;border-radius:8px;background:var(--agy-card-alt);border:1px solid var(--agy-border);line-height:1.5;white-space:pre-wrap;word-break:break-word;"></div>
       </div>
 

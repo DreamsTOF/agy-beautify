@@ -292,11 +292,12 @@ export const DEFAULT_SETTINGS = {
   thoughtTranslateMode: 'off', // 'off' | 'machine' | 'ai' (opt-in by default; zero unsolicited network calls)
   thoughtTranslateScope: 'live', // 'live' | 'native' | 'both'
   thoughtTranslateView: 'translated', // 'translated' | 'bilingual' | 'raw'
-  thoughtTranslateTargetLang: 'zh-CN', // 'zh-CN' | 'zh-TW' | 'en' | 'ja' | 'ko'
+  thoughtTranslateTargetLang: 'auto', // 'auto' | 'zh-CN' | 'zh-TW' | 'en' | 'ja' | 'ko'
+  thoughtTranslateMtProvider: 'auto', // 'auto' | 'bing' | 'google'
   thoughtTranslateAiConnId: '', // optional reuse of extSubagentApiConnections id
   thoughtTranslateAiBaseUrl: '',
   thoughtTranslateAiModel: '',
-  thoughtTranslateAiStyle: 'technical', // 'technical' | 'concise'
+  thoughtTranslateAiStyle: 'faithful', // 'faithful' | 'technical' | 'concise'
   thoughtTranslateAiFallback: true,
   thoughtTranslateAiDisableThinking: true,
   thoughtTranslateStreamPolicy: 'hybrid', // 'hybrid' | 'realtime' | 'settled'
@@ -1088,7 +1089,8 @@ export function sanitizeSettings(raw) {
     thoughtTranslateMode: oneOf(obj.thoughtTranslateMode, ['off', 'machine', 'ai'], DEFAULT_SETTINGS.thoughtTranslateMode),
     thoughtTranslateScope: oneOf(obj.thoughtTranslateScope, ['live', 'native', 'both'], DEFAULT_SETTINGS.thoughtTranslateScope),
     thoughtTranslateView: oneOf(obj.thoughtTranslateView, ['translated', 'bilingual', 'raw'], DEFAULT_SETTINGS.thoughtTranslateView),
-    thoughtTranslateTargetLang: oneOf(obj.thoughtTranslateTargetLang, ['zh-CN', 'zh-TW', 'en', 'ja', 'ko'], DEFAULT_SETTINGS.thoughtTranslateTargetLang),
+    thoughtTranslateTargetLang: oneOf(obj.thoughtTranslateTargetLang, ['auto', 'zh-CN', 'zh-TW', 'en', 'ja', 'ko'], DEFAULT_SETTINGS.thoughtTranslateTargetLang),
+    thoughtTranslateMtProvider: oneOf(obj.thoughtTranslateMtProvider, ['auto', 'bing', 'google'], DEFAULT_SETTINGS.thoughtTranslateMtProvider),
     thoughtTranslateAiConnId: typeof obj.thoughtTranslateAiConnId === 'string'
       ? obj.thoughtTranslateAiConnId.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 32)
       : DEFAULT_SETTINGS.thoughtTranslateAiConnId,
@@ -1098,7 +1100,7 @@ export function sanitizeSettings(raw) {
     thoughtTranslateAiModel: typeof obj.thoughtTranslateAiModel === 'string'
       ? obj.thoughtTranslateAiModel.trim().slice(0, 96)
       : DEFAULT_SETTINGS.thoughtTranslateAiModel,
-    thoughtTranslateAiStyle: oneOf(obj.thoughtTranslateAiStyle, ['technical', 'concise'], DEFAULT_SETTINGS.thoughtTranslateAiStyle),
+    thoughtTranslateAiStyle: oneOf(obj.thoughtTranslateAiStyle, ['faithful', 'technical', 'concise'], DEFAULT_SETTINGS.thoughtTranslateAiStyle),
     thoughtTranslateAiFallback: bool('thoughtTranslateAiFallback', DEFAULT_SETTINGS.thoughtTranslateAiFallback),
     thoughtTranslateAiDisableThinking: bool('thoughtTranslateAiDisableThinking', DEFAULT_SETTINGS.thoughtTranslateAiDisableThinking),
     thoughtTranslateStreamPolicy: oneOf(obj.thoughtTranslateStreamPolicy, ['hybrid', 'realtime', 'settled'], DEFAULT_SETTINGS.thoughtTranslateStreamPolicy),

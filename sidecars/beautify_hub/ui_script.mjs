@@ -991,8 +991,9 @@ function renderSettingsAndWallpapers(data) {
   const trScope = s.thoughtTranslateScope || 'live';
   const trView = s.thoughtTranslateView || 'translated';
   const trStream = s.thoughtTranslateStreamPolicy || 'hybrid';
-  const trLang = s.thoughtTranslateTargetLang || 'zh-CN';
-  const trStyle = s.thoughtTranslateAiStyle || 'technical';
+  const trLang = s.thoughtTranslateTargetLang || 'auto';
+  const trMtProvider = s.thoughtTranslateMtProvider || 'auto';
+  const trStyle = s.thoughtTranslateAiStyle || 'faithful';
   const trBadge = document.getElementById('thoughtTrStatusBadge');
   if (trBadge) {
     trBadge.textContent = trMode === 'ai' ? 'AI 润色' : trMode === 'machine' ? '免费机翻' : '已关闭';
@@ -1013,6 +1014,8 @@ function renderSettingsAndWallpapers(data) {
   for (const b of document.querySelectorAll('#segThoughtTrStyle button')) {
     b.classList.toggle('active', b.dataset.trstyle === trStyle);
   }
+  const selTrMtProvider = document.getElementById('selThoughtTrMtProvider');
+  if (selTrMtProvider && document.activeElement !== selTrMtProvider) selTrMtProvider.value = trMtProvider;
   const selTrLang = document.getElementById('selThoughtTrLang');
   if (selTrLang && document.activeElement !== selTrLang) selTrLang.value = trLang;
   const chkTrKeep = document.getElementById('chkThoughtTrKeepAfterDone');
@@ -1073,7 +1076,7 @@ function renderSettingsAndWallpapers(data) {
   updateTrKeyHintForUrl(inpTrUrl ? inpTrUrl.value : (s.thoughtTranslateAiBaseUrl || ''));
   const cacheHint = document.getElementById('thoughtTrCacheHint');
   if (cacheHint) {
-    cacheHint.textContent = '📦 内存译文缓存：' + (trStatus.fullCacheSize || 0) + ' 条 / ' + (trStatus.paraCacheSize || 0) + ' 段（仅存内存、上限 240 条，重启自动清零）';
+    cacheHint.textContent = '📦 译文缓存：' + (trStatus.fullCacheSize || 0) + ' 条 / ' + (trStatus.paraCacheSize || 0) + ' 段（内存 + 磁盘持久化，重启自动复用）';
   }
   const aiDetails = document.getElementById('thoughtTrAiDetails');
   if (aiDetails && trMode === 'ai' && !aiDetails.dataset.userTouched) {
@@ -2519,6 +2522,13 @@ if (selTrLangEl) {
     await refresh(false);
   };
 }
+const selTrMtProviderEl = document.getElementById('selThoughtTrMtProvider');
+if (selTrMtProviderEl) {
+  selTrMtProviderEl.onchange = async () => {
+    await post('/api/thought-translate/config', { thoughtTranslateMtProvider: selTrMtProviderEl.value });
+    await refresh(false);
+  };
+}
 const selTrConnEl = document.getElementById('selThoughtTrConn');
 if (selTrConnEl) {
   selTrConnEl.onchange = async () => {
@@ -2776,6 +2786,8 @@ if (btnTrTest) {
     const m = document.getElementById('inpThoughtTrModel');
     const k = document.getElementById('inpThoughtTrApiKey');
     const sc = document.getElementById('selThoughtTrConn');
+    const trLangRaw = latestData?.settings?.thoughtTranslateTargetLang || 'auto';
+    const trLangResolved = trLangRaw === 'auto' ? (activeUiLang === 'en' ? 'en' : 'zh-CN') : trLangRaw;
     btnTrTest.disabled = true;
     if (out) {
       out.style.display = 'block';
@@ -2787,12 +2799,13 @@ if (btnTrTest) {
         thoughtTranslateAiConnId: sc ? sc.value : undefined,
         thoughtTranslateAiBaseUrl: u ? u.value.trim() : undefined,
         thoughtTranslateAiModel: m ? m.value.trim() : undefined,
+        targetLang: trLangResolved,
         ...(k && k.value.trim() ? { apiKey: k.value.trim() } : {}),
       });
       if (k && k.value.trim()) k.value = '';
       if (out) {
         if (res?.ok) {
-          const engTxt = res.engine === 'ai' ? ('AI (' + (res.route || 'model') + ')') : ('机翻 (' + (res.route || 'gtx') + ')');
+          const engTxt = res.engine === 'ai' ? ('AI (' + (res.route || 'model') + ')') : ('机翻 (' + (res.route || 'bing') + ')');
           out.style.color = res.fallback ? 'var(--agy-warn)' : 'var(--agy-ok)';
           out.textContent =
             (res.fallback ? '⚠ AI 未就绪已降级：' + (res.fallbackReason || '') + '\\n' : '✓ 测试成功 · ') +

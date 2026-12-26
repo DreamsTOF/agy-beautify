@@ -5528,10 +5528,14 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
   const { masked, spans, tag } = maskCodeSpans(sample);
   assert.ok(!masked.includes('syncLiveThoughtChain'));
   assert.ok(!masked.includes('const x = 1'));
-  const simulatedMt = masked.replace('Check', '检查').replace('Then return.', '然后返回。').replace(`__${tag}_0__`, `__ ${tag} _ 0 __`);
+  assert.ok(masked.includes(`[[${tag}0]]`));
+  const simulatedMt = masked.replace('Check', '检查').replace('Then return.', '然后返回。');
   const restored = restoreCodeSpans(simulatedMt, spans, tag);
   assert.match(restored, /`syncLiveThoughtChain\(\)`/);
   assert.match(restored, /const x = 1;/);
+  // Tolerate providers that insert spaces inside placeholders
+  const spaced = masked.replace(`[[${tag}0]]`, `[[ ${tag} 0 ]]`);
+  assert.match(restoreCodeSpans(spaced, spans, tag), /`syncLiveThoughtChain\(\)`/);
 
   // 2. Language detection heuristic
   assert.equal(needsTranslation('我已经检查完了全部代码，准备开始修改设置面板。', 'zh-CN'), false);
@@ -5548,31 +5552,31 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
     let aiCalls = 0;
     let forceGtx429 = false;
     let forceAi500 = false;
+    let forceBing429 = false;
+    let lastAiSystem = '';
 
     const fakeHttp = async (urlStr, opts = {}) => {
-      if (urlStr.startsWith('https://translate.googleapis.com/')) {
+      if (urlStr.startsWith('https://edge.microsoft.com/translate/translatetext')) {
+        bingCalls++;
+        if (forceBing429) return { status: 429, headers: {}, text: 'rate limited' };
+        const u = new URL(urlStr);
+        assert.equal(u.searchParams.get('to'), 'zh-Hans');
+        assert.equal(u.searchParams.get('isEnterpriseClient'), 'false');
+        assert.equal(opts.method, 'POST');
+        assert.match(String(opts.headers?.['Content-Type'] || ''), /application\/json/);
+        const body = JSON.parse(String(opts.body || '[]'));
+        const txt = body[0] || '';
+        return { status: 200, headers: {}, text: JSON.stringify([{ translations: [{ text: `[BingEdge译] ${txt}` }] }]) };
+      }
+      if (urlStr === 'https://translate.googleapis.com/translate_a/single') {
         gtxCalls++;
         if (forceGtx429) return { status: 429, headers: {}, text: 'rate limited' };
-        const q = new URL(urlStr).searchParams.get('q') || '';
-        return { status: 200, headers: {}, text: JSON.stringify([[[`[GTX译] ${q}`, q]]]) };
-      }
-      if (urlStr.startsWith('https://clients5.google.com/')) {
-        if (forceGtx429) return { status: 429, headers: {}, text: 'rate limited' };
-        const q = new URL(urlStr).searchParams.get('q') || '';
-        return { status: 200, headers: {}, text: JSON.stringify([[`[GDict译] ${q}`, 'en']]) };
-      }
-      if (urlStr.includes('bing.com/translator')) {
-        return {
-          status: 200,
-          headers: {},
-          text: '<script>IG:"TEST_IG";var params_AbusePreventionHelper = [123456, "BING_TOK", 3600000];</script><div data-iid="translator.5023"></div>',
-        };
-      }
-      if (urlStr.includes('bing.com/ttranslatev3')) {
-        bingCalls++;
+        assert.equal(opts.method, 'POST');
         const params = new URLSearchParams(String(opts.body || ''));
-        const txt = params.get('text') || '';
-        return { status: 200, headers: {}, text: JSON.stringify([{ translations: [{ text: `[Bing译] ${txt}` }] }]) };
+        assert.equal(params.get('client'), 'gtx');
+        assert.equal(params.get('tl'), 'zh-CN');
+        const q = params.get('q') || '';
+        return { status: 200, headers: {}, text: JSON.stringify([[[`[GTX译] ${q}`, q]]]) };
       }
       if (urlStr === 'https://api.deepseek.com/v1/chat/completions') {
         aiCalls++;
@@ -5580,6 +5584,7 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
           return { status: 500, headers: {}, text: JSON.stringify({ error: { message: 'upstream error with sk-secret123456' } }) };
         }
         const body = JSON.parse(String(opts.body || '{}'));
+        lastAiSystem = body.messages?.[0]?.content || '';
         const userTxt = body.messages?.[1]?.content || '';
         return {
           status: 200,
@@ -5596,31 +5601,32 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
       httpRequestImpl: fakeHttp,
     });
 
-    // Paragraph 1 translates via GTX
+    // Paragraph 1 translates via Bing Edge (single POST JSON, no token scraping)
     const r1 = await translator.translate('First paragraph checks `settings.mjs`.', { thoughtTranslateMode: 'machine' });
     assert.equal(r1.ok, true);
-    assert.equal(r1.route, 'gtx');
-    assert.match(r1.translated, /\[GTX译\]/);
+    assert.equal(r1.route, 'bing');
+    assert.match(r1.translated, /\[BingEdge译\]/);
     assert.match(r1.translated, /`settings\.mjs`/);
-    assert.equal(gtxCalls, 1);
+    assert.equal(bingCalls, 1);
+    assert.equal(gtxCalls, 0);
 
-    // Growing live thought appends Paragraph 2 -> Paragraph 1 hits paraCache, ONLY Paragraph 2 calls GTX
+    // Growing live thought appends Paragraph 2 -> Paragraph 1 hits paraCache, ONLY Paragraph 2 calls Bing Edge
     const r2 = await translator.translate(
       'First paragraph checks `settings.mjs`.\n\nSecond paragraph inspects `injector.mjs`.',
       { thoughtTranslateMode: 'machine' },
     );
     assert.equal(r2.ok, true);
-    assert.equal(gtxCalls, 2);
+    assert.equal(bingCalls, 2);
     assert.match(r2.translated, /`injector\.mjs`/);
 
-    // GTX 429 triggers automatic fallback to Bing
-    forceGtx429 = true;
-    const r3 = await translator.translate('Third paragraph hits rate limit on GTX.', { thoughtTranslateMode: 'machine' });
+    // Bing Edge 429 triggers automatic fallback to Google POST form
+    forceBing429 = true;
+    const r3 = await translator.translate('Third paragraph hits rate limit on Bing Edge.', { thoughtTranslateMode: 'machine' });
     assert.equal(r3.ok, true);
-    assert.equal(r3.route, 'bing');
-    assert.equal(bingCalls, 1);
-    assert.match(r3.translated, /\[Bing译\]/);
-
+    assert.equal(r3.route, 'google');
+    assert.equal(gtxCalls, 1);
+    assert.match(r3.translated, /\[GTX译\]/);
+    forceBing429 = false;
     // AI mode with secure key storage
     const stAfterKey = translator.saveApiKey('sk-secret1234567890');
     assert.equal(stAfterKey.hasApiKey, true);
@@ -5629,7 +5635,7 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
       thoughtTranslateMode: 'ai',
       thoughtTranslateAiBaseUrl: 'https://api.deepseek.com/v1',
       thoughtTranslateAiModel: 'deepseek-chat',
-      thoughtTranslateAiStyle: 'technical',
+      thoughtTranslateAiStyle: 'faithful',
       thoughtTranslateAiFallback: true,
     };
     const rAi = await translator.translate('Fourth paragraph should be polished by AI model.', aiSettings);
@@ -5638,6 +5644,7 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
     assert.equal(rAi.route, 'deepseek-chat');
     assert.equal(aiCalls, 1);
     assert.match(rAi.translated, /\[AI润色\]/);
+    assert.match(lastAiSystem, /忠实翻译/);
 
     // AI failure automatically falls back to free machine translate & redacts API key from reason
     forceAi500 = true;
@@ -5659,11 +5666,13 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
       thoughtTranslateAiModel: 'deepseek-chat',
       thoughtTranslateAiStyle: 'concise',
       thoughtTranslateAiFallback: false,
+      thoughtTranslateMtProvider: 'google',
     });
     assert.equal(updated.thoughtTranslateMode, 'ai');
     assert.equal(updated.thoughtTranslateView, 'bilingual');
     assert.equal(updated.thoughtTranslateTargetLang, 'zh-TW');
     assert.equal(updated.thoughtTranslateAiStyle, 'concise');
+    assert.equal(updated.thoughtTranslateMtProvider, 'google');
     assert.equal(updated.thoughtTranslateAiFallback, false);
 
     // 5. Telemetry full thought extraction no longer truncates at 600 chars
@@ -5700,6 +5709,9 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
     assert.match(html, /id="segThoughtTrMode"/);
     assert.match(html, /id="segThoughtTrView"/);
     assert.match(html, /id="btnThoughtTrFetchModels"/);
+    assert.match(html, /id="selThoughtTrMtProvider"/);
+    assert.match(html, /data-trstyle="faithful"/);
+    assert.match(html, /<option value="auto">跟随界面语言/);
     assert.match(html, /id="selThoughtTrModelList"/);
     assert.doesNotThrow(() => new Function(createSidebarScript()));
 
@@ -5813,6 +5825,114 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
   } finally {
     try { rmSync(cfgDir, { recursive: true, force: true }); } catch {}
   }
+});
+
+test('Thought fragments & durable translation cache align with DSH behavior', async () => {
+  const { reasoningFragments } = await import('./thought_fragments.mjs');
+  const { createThoughtTranslator, needsTranslation } = await import('./thought_translator.mjs');
+
+  // 1. Paragraph fragmentation preserves whitespace and marks the unfinished tail
+  const text = 'First paragraph.\n\nSecond paragraph still streaming';
+  const running = reasoningFragments(text, true, 4000);
+  assert.equal(running.length, 2);
+  assert.equal(running[0].text, 'First paragraph.');
+  assert.equal(running[0].suffix, '\n\n');
+  assert.equal(running[0].complete, true);
+  assert.equal(running[1].text, 'Second paragraph still streaming');
+  assert.equal(running[1].complete, false);
+  assert.equal(reasoningFragments(text, false, 4000)[1].complete, true);
+
+  // 2. Long paragraphs split at request size without breaking surrogate pairs
+  const long = 'word '.repeat(1200);
+  const parts = reasoningFragments(long, false, 4000);
+  assert.ok(parts.length >= 2);
+  assert.ok(parts.every(p => p.text.length <= 4000));
+  assert.equal(parts.map(p => p.text + p.suffix).join(''), long);
+  const emoji = 'a'.repeat(3999) + '😀😀' + ' tail';
+  const emojiParts = reasoningFragments(emoji, false, 4000);
+  assert.equal(emojiParts.map(p => p.text + p.suffix).join(''), emoji);
+  assert.ok(emojiParts.every(p => !/[\uD800-\uDBFF]$/.test(p.text)));
+
+  // 3. Mixed Chinese + English still triggers translation; pure target language skips
+  assert.equal(needsTranslation('我已经检查完了全部代码，准备开始修改设置面板。', 'zh-CN'), false);
+  assert.equal(needsTranslation('先看下代码：I need to inspect telemetry.mjs and fix the truncation limit right now.', 'zh-CN'), true);
+  assert.equal(needsTranslation('我现在需要检查 cache key 是否包含完整文本。', 'zh-CN'), true);
+
+  // 4. Durable cache survives restart; clearCache removes it
+  const dir = mkdtempSync(join(tmpdir(), 'agy-thought-persist-'));
+  try {
+    let calls = 0;
+    const fakeHttp = async (urlStr, opts = {}) => {
+      calls++;
+      const body = JSON.parse(String(opts.body || '[]'));
+      return { status: 200, headers: {}, text: JSON.stringify([{ translations: [{ text: `[持久译] ${body[0]}` }] }]) };
+    };
+    const t1 = createThoughtTranslator({ configDir: dir, httpRequestImpl: fakeHttp });
+    const r1 = await t1.translate('Persist this paragraph across restarts.', { thoughtTranslateMode: 'machine' });
+    assert.equal(r1.ok, true);
+    assert.equal(calls, 1);
+    await new Promise(r => setTimeout(r, 1400));
+    assert.ok(existsSync(join(dir, 'thought-translator-cache.json')));
+    const t2 = createThoughtTranslator({ configDir: dir, httpRequestImpl: fakeHttp });
+    const r2 = await t2.translate('Persist this paragraph across restarts.', { thoughtTranslateMode: 'machine' });
+    assert.equal(r2.ok, true);
+    assert.equal(r2.route, 'cache');
+    assert.equal(calls, 1);
+    assert.ok(t2.getPublicStatus({}).paraCacheSize >= 1);
+    t2.clearCache();
+    assert.equal(existsSync(join(dir, 'thought-translator-cache.json')), false);
+  } finally {
+    try { rmSync(dir, { recursive: true, force: true }); } catch {}
+  }
+});
+
+test('Fragment assembly & runtime bundle guard DSH-aligned streaming behavior', async () => {
+  const { assembleThoughtFragments } = await import('./thought_fragments.mjs');
+  const { buildRuntimeBundle } = await import('./injector.mjs');
+
+  // Own entry wins; fallback preview fills missing own entries while pending
+  const text = 'First paragraph.\n\nSecond paragraph.';
+  const own = new Map([['First paragraph.', { ok: true, translated: '第一段。', engine: 'machine', route: 'bing', skipped: false }]]);
+  const fb = new Map([['Second paragraph.', { ok: true, translated: '第二段预览。', engine: 'machine', route: 'bing', skipped: false }]]);
+  const preview = assembleThoughtFragments(text, true, 4000, frag => ({ own: own.get(frag), fallback: fb.get(frag) }));
+  assert.equal(preview.translated, '第一段。\n\n第二段预览。');
+  assert.equal(preview.pending, true);
+  assert.equal(preview.previewOnly, true);
+  assert.equal(preview.engine, 'machine');
+
+  // Missing fragments keep original text and mark pending
+  const missing = assembleThoughtFragments(text, false, 4000, () => ({}));
+  assert.equal(missing.translated, text);
+  assert.equal(missing.pending, true);
+  assert.equal(missing.skipped, false);
+
+  // All skipped fragments report skipped=true (already target language)
+  const skipped = assembleThoughtFragments('已经是中文了。', true, 4000, () => ({ own: { ok: true, translated: '已经是中文了。', skipped: true, engine: 'machine', route: 'already-target-lang' } }));
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.pending, false);
+
+  // Failed fragment surfaces error but keeps original text
+  const failed = assembleThoughtFragments('Failed paragraph.', true, 4000, () => ({ own: { ok: false, error: 'boom' } }));
+  assert.equal(failed.translated, 'Failed paragraph.');
+  assert.equal(failed.error, 'boom');
+  assert.equal(failed.pending, false);
+
+  // includeTail=false keeps the unfinished tail original without marking it pending once a completed fragment exists
+  const streaming = 'Done paragraph.\n\nStill streaming tail';
+  const tailLookup = frag => ({ own: frag === 'Done paragraph.' ? { ok: true, translated: '已完成段落。', skipped: false, engine: 'machine', route: 'bing' } : null });
+  const tailPreview = assembleThoughtFragments(streaming, false, 4000, tailLookup, { includeTail: false });
+  assert.equal(tailPreview.translated, '已完成段落。\n\nStill streaming tail');
+  assert.equal(tailPreview.pending, false);
+  const tailOnly = assembleThoughtFragments('Still streaming tail', false, 4000, () => ({}), { includeTail: false });
+  assert.equal(tailOnly.translated, 'Still streaming tail');
+  assert.equal(tailOnly.pending, true);
+
+  // Runtime bundle compiles with the fragment helpers wired in
+  const { code, hash } = buildRuntimeBundle(1, {});
+  assert.equal(hash.length, 16);
+  assert.match(code, /reasoningFragments/);
+  assert.match(code, /assembleThoughtFragments/);
+  assert.doesNotThrow(() => new Function(code));
 });
 
 test('Weekly quota attribution: ledger snapshots track measured drops, backfill residual estimate, persist across restart, and translate labels', async () => {

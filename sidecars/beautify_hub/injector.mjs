@@ -5,6 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { ZH_ATTR_PATTERNS, ZH_EXACT, ZH_PATTERNS } from './i18n_dict.mjs';
+import { reasoningFragments, assembleThoughtFragments as assembleThoughtFragmentsPure } from './thought_fragments.mjs';
 import { ensureLoopbackNoProxy, loopbackFetch } from './loopback_fetch.mjs';
 import {
   UI_EN_EXACT,
@@ -506,6 +507,8 @@ function pageInstallBeautifyRuntime(
   resolveUiLanguageFn,
   translatePluginUiTextFn,
   applyPluginDomLanguageFn,
+  reasoningFragmentsFn,
+  assembleThoughtFragmentsFn,
 ) {
   if (globalThis.__agyBeautifyRuntime?.owner > owner) return 'superseded';
   if (globalThis.__agyBeautifyRuntime?.owner === owner && globalThis.__agyBeautifyRuntime?.hash === hash) return true;
@@ -9995,8 +9998,10 @@ function pageInstallBeautifyRuntime(
   let thoughtSelectedStepIdx = -1; // -1 = follow latest thought step in turn
   let thoughtFinalElapsedSec = 0;
 
-  // Live Thought Translation Runtime (Dual-Mode: Free Machine + OpenAI-compatible AI + Hybrid Streaming)
-  const thoughtTrCache = new Map();
+  // Live Thought Translation Runtime (Fragment-level streaming: Free Machine + OpenAI-compatible AI)
+  const THOUGHT_TR_MAX_CHARS = 4000;
+  const thoughtTrCache = new Map(); // full-text results (native panels)
+  const thoughtTrFragCache = new Map(); // `${sig}|${fragment}` -> entry
   let thoughtTrTimer = null;
   let thoughtAiPolishTimer = null;
   let thoughtTrInflight = false;
@@ -10004,6 +10009,7 @@ function pageInstallBeautifyRuntime(
   let thoughtTrDesiredKey = '';
   let thoughtTrDesiredText = '';
   let thoughtTrDesiredMode = '';
+  let thoughtTrDesiredFinal = true;
   let thoughtTrPendingPolishKey = '';
   let thoughtTrPendingPolishText = '';
   let thoughtLastRawLen = 0;
@@ -10034,6 +10040,7 @@ function pageInstallBeautifyRuntime(
     thoughtTrDesiredKey = '';
     thoughtTrDesiredText = '';
     thoughtTrDesiredMode = '';
+    thoughtTrDesiredFinal = true;
     thoughtTrPendingPolishKey = '';
     thoughtTrPendingPolishText = '';
     thoughtLastRawLen = 0;
@@ -10062,21 +10069,98 @@ function pageInstallBeautifyRuntime(
     resetThoughtTrState();
   };
 
+  const resolveThoughtTargetLang = () => {
+    const raw = settings.thoughtTranslateTargetLang || 'zh-CN';
+    if (raw === 'auto') return getUiLang() === 'en' ? 'en' : 'zh-CN';
+    return raw;
+  };
+
   const getThoughtTrConfigSig = (modeOverride = '') => {
     const mode = modeOverride || settings.thoughtTranslateMode || 'off';
-    const lang = settings.thoughtTranslateTargetLang || 'zh-CN';
-    if (mode !== 'ai') return `${mode}|${lang}`;
-    return `${mode}|${lang}|${settings.thoughtTranslateAiConnId || ''}|${settings.thoughtTranslateAiBaseUrl || ''}|${settings.thoughtTranslateAiModel || ''}|${settings.thoughtTranslateAiStyle || 'technical'}|${settings.thoughtTranslateAiDisableThinking !== false ? 1 : 0}|${settings.thoughtTranslateAiFallback !== false ? 1 : 0}`;
+    const lang = resolveThoughtTargetLang();
+    if (mode !== 'ai') return `${mode}|${lang}|${settings.thoughtTranslateMtProvider || 'auto'}`;
+    return `${mode}|${lang}|${settings.thoughtTranslateAiConnId || ''}|${settings.thoughtTranslateAiBaseUrl || ''}|${settings.thoughtTranslateAiModel || ''}|${settings.thoughtTranslateAiStyle || 'faithful'}|${settings.thoughtTranslateAiDisableThinking !== false ? 1 : 0}|${settings.thoughtTranslateAiFallback !== false ? 1 : 0}`;
   };
 
   const putThoughtTrCache = (key, entry) => {
     if (thoughtTrCache.has(key)) thoughtTrCache.delete(key);
     thoughtTrCache.set(key, entry);
-    while (thoughtTrCache.size > 120) {
+    while (thoughtTrCache.size > 160) {
       const oldest = thoughtTrCache.keys().next().value;
       if (oldest === undefined) break;
       thoughtTrCache.delete(oldest);
     }
+  };
+
+  const putThoughtTrFragCache = (key, entry) => {
+    if (thoughtTrFragCache.has(key)) thoughtTrFragCache.delete(key);
+    thoughtTrFragCache.set(key, entry);
+    while (thoughtTrFragCache.size > 1200) {
+      const oldest = thoughtTrFragCache.keys().next().value;
+      if (oldest === undefined) break;
+      thoughtTrFragCache.delete(oldest);
+    }
+  };
+
+  const assembleThoughtFragments = (text, isFinal, sig, opts = {}) => {
+    const fallbackSig = opts.fallbackSig || '';
+    return assembleThoughtFragmentsFn(text, isFinal, THOUGHT_TR_MAX_CHARS, fragment => ({
+      own: thoughtTrFragCache.get(`${sig}|${fragment}`),
+      fallback: fallbackSig ? thoughtTrFragCache.get(`${fallbackSig}|${fragment}`) : null,
+    }), opts);
+  };
+
+  const translateThoughtFragments = async ({ text, isFinal, mode, force = false, isPreview = false, fallbackSig = '', includeTail = true, onUpdate, shouldStop }) => {
+    const sig = getThoughtTrConfigSig(mode);
+    const fragments = reasoningFragmentsFn(text, !isFinal, THOUGHT_TR_MAX_CHARS);
+    const assemble = () => assembleThoughtFragments(text, isFinal, sig, { previewOnly: isPreview, fallbackSig, includeTail });
+    let assembled = assemble();
+    if (onUpdate) onUpdate(assembled);
+    if (!assembled.pending) return assembled;
+    for (const f of fragments) {
+      if (!f.complete && !includeTail) continue;
+      if (shouldStop && shouldStop()) return assembled;
+      if (!f.text.trim()) continue;
+      const key = `${sig}|${f.text}`;
+      if (!force && thoughtTrFragCache.has(key)) continue;
+      try {
+        const res = await invokeSidecarAsync({
+          action: 'translateThought',
+          text: f.text,
+          force,
+          modeOverride: mode,
+          targetLang: resolveThoughtTargetLang(),
+        }, 30000);
+        if (shouldStop && shouldStop()) return assembled;
+        if (res && res.ok) {
+          putThoughtTrFragCache(key, {
+            ok: true,
+            translated: String(res.translated || ''),
+            engine: String(res.engine || mode),
+            route: String(res.route || ''),
+            fallback: Boolean(res.fallback),
+            fallbackReason: String(res.fallbackReason || ''),
+            skipped: Boolean(res.skipped),
+            error: '',
+            latencyMs: Number(res.latencyMs) || 0,
+          });
+        } else {
+          putThoughtTrFragCache(key, { ok: false, error: String(res?.error || '思考翻译失败') });
+          assembled = assemble();
+          if (onUpdate) onUpdate(assembled);
+          break;
+        }
+      } catch (err) {
+        if (shouldStop && shouldStop()) return assembled;
+        putThoughtTrFragCache(key, { ok: false, error: String(err?.message || '思考翻译请求超时') });
+        assembled = assemble();
+        if (onUpdate) onUpdate(assembled);
+        break;
+      }
+      assembled = assemble();
+      if (onUpdate) onUpdate(assembled);
+    }
+    return assembled;
   };
 
   const runThoughtTranslationNow = (force = false, modeOverride = '', isPreview = false) => {
@@ -10084,77 +10168,69 @@ function pageInstallBeautifyRuntime(
     const text = thoughtTrDesiredText;
     const baseMode = settings.thoughtTranslateMode || 'off';
     const effectiveMode = modeOverride || thoughtTrDesiredMode || baseMode;
-    const key = `${getThoughtTrConfigSig(effectiveMode)}|${text}`;
     if (!text || effectiveMode === 'off') return;
     if (!force && thoughtTrInflight) return;
 
+    const sig = getThoughtTrConfigSig(effectiveMode);
+    const key = `${sig}|${text}`;
+    const isFinal = thoughtTrDesiredFinal !== false;
+    const fallbackSig = effectiveMode === 'ai' && (settings.thoughtTranslateStreamPolicy || 'hybrid') === 'hybrid'
+      ? getThoughtTrConfigSig('machine')
+      : '';
+    const includeTail = isFinal || (settings.thoughtTranslateStreamPolicy || 'hybrid') !== 'hybrid';
     const mySeq = ++thoughtTrReqSeq;
     thoughtTrInflight = true;
-    thoughtTrState = { ...thoughtTrState, pending: true, error: '' };
+    const initial = assembleThoughtFragments(text, isFinal, sig, { previewOnly: isPreview, fallbackSig, includeTail });
+    thoughtTrState = { ...thoughtTrState, ...initial, key, rawText: text };
     thoughtSig = '';
     syncLiveThoughtChain();
 
-    invokeSidecarAsync({
-      action: 'translateThought',
+    translateThoughtFragments({
       text,
+      isFinal,
+      mode: effectiveMode,
       force,
-      ...(modeOverride ? { modeOverride } : {}),
-    }, 60000)
-      .then(res => {
+      isPreview,
+      fallbackSig,
+      includeTail,
+      shouldStop: () => disposed || mySeq !== thoughtTrReqSeq,
+      onUpdate: assembled => {
         if (disposed || mySeq !== thoughtTrReqSeq) return;
-        thoughtTrInflight = false;
-        if (res && res.ok) {
-          const entry = {
-            key,
-            rawText: text,
-            translated: String(res.translated || ''),
-            engine: String(res.engine || effectiveMode),
-            route: String(res.route || ''),
-            fallback: Boolean(res.fallback),
-            fallbackReason: String(res.fallbackReason || ''),
-            skipped: Boolean(res.skipped),
-            pending: false,
-            previewOnly: Boolean(isPreview && baseMode === 'ai' && effectiveMode === 'machine'),
-            error: '',
-            latencyMs: Number(res.latencyMs) || 0,
-          };
-          putThoughtTrCache(key, entry);
-          thoughtTrState = entry;
-        } else {
-          thoughtTrState = {
-            ...thoughtTrState,
-            pending: false,
-            error: String(res?.error || '思考翻译失败'),
-          };
-        }
+        thoughtTrState = { ...thoughtTrState, ...assembled, key, rawText: text };
         thoughtSig = '';
         syncLiveThoughtChain();
-        // If newer text arrived while in flight, immediately schedule it
-        if (thoughtTrDesiredKey && thoughtTrDesiredKey !== key && (settings.thoughtTranslateMode || 'off') !== 'off') {
-          scheduleThoughtTranslation({ force: false, modeOverride: thoughtTrDesiredMode, isPreview: thoughtTrDesiredMode === 'machine' && (settings.thoughtTranslateMode || 'off') === 'ai' });
-        } else if (thoughtTrPendingPolishKey && thoughtTrPendingPolishKey === `${getThoughtTrConfigSig('ai')}|${thoughtTrDesiredText}` && (settings.thoughtTranslateMode || 'off') === 'ai' && thoughtTrState.engine !== 'ai' && !thoughtTrState.skipped) {
-          // Polish was deferred because a preview request was in flight
-          const polishText = thoughtTrPendingPolishText;
-          thoughtTrPendingPolishKey = '';
-          thoughtTrPendingPolishText = '';
-          if (polishText === thoughtTrDesiredText) {
-            thoughtTrDesiredMode = 'ai';
-            thoughtTrDesiredKey = `${getThoughtTrConfigSig('ai')}|${polishText}`;
-            runThoughtTranslationNow(false, 'ai', false);
-          }
+      },
+    }).then(assembled => {
+      if (disposed || mySeq !== thoughtTrReqSeq) return;
+      thoughtTrInflight = false;
+      thoughtTrState = { ...thoughtTrState, ...assembled, key, rawText: text, pending: assembled.pending };
+      thoughtSig = '';
+      syncLiveThoughtChain();
+      // If newer text arrived while in flight, immediately schedule it
+      if (thoughtTrDesiredKey && thoughtTrDesiredKey !== key && (settings.thoughtTranslateMode || 'off') !== 'off') {
+        scheduleThoughtTranslation({ force: false, modeOverride: thoughtTrDesiredMode, isPreview: thoughtTrDesiredMode === 'machine' && (settings.thoughtTranslateMode || 'off') === 'ai' });
+      } else if (thoughtTrPendingPolishKey && thoughtTrPendingPolishKey === `${getThoughtTrConfigSig('ai')}|${thoughtTrDesiredText}` && (settings.thoughtTranslateMode || 'off') === 'ai' && thoughtTrState.engine !== 'ai' && !thoughtTrState.skipped) {
+        // Polish was deferred because a preview request was in flight
+        const polishText = thoughtTrPendingPolishText;
+        thoughtTrPendingPolishKey = '';
+        thoughtTrPendingPolishText = '';
+        if (polishText === thoughtTrDesiredText) {
+          thoughtTrDesiredMode = 'ai';
+          thoughtTrDesiredKey = `${getThoughtTrConfigSig('ai')}|${polishText}`;
+          runThoughtTranslationNow(false, 'ai', false);
         }
-      })
-      .catch(err => {
-        if (disposed || mySeq !== thoughtTrReqSeq) return;
-        thoughtTrInflight = false;
-        thoughtTrState = {
-          ...thoughtTrState,
-          pending: false,
-          error: String(err?.message || '思考翻译请求超时'),
-        };
-        thoughtSig = '';
-        syncLiveThoughtChain();
-      });
+      }
+    }).catch(err => {
+      if (disposed || mySeq !== thoughtTrReqSeq) return;
+      thoughtTrInflight = false;
+      thoughtTrState = {
+        ...thoughtTrState,
+        pending: false,
+        error: String(err?.message || '思考翻译请求超时'),
+      };
+      thoughtSig = '';
+      syncLiveThoughtChain();
+    });
   };
 
   const scheduleThoughtTranslation = ({ force = false, modeOverride = '', isPreview = false, delayMs = -1 } = {}) => {
@@ -10169,7 +10245,7 @@ function pageInstallBeautifyRuntime(
     const hasPrev = Boolean(thoughtTrState.translated);
     const delay = delayMs >= 0
       ? delayMs
-      : (mode === 'ai' ? (hasPrev ? 1350 : 480) : (hasPrev ? 650 : 220));
+      : (mode === 'ai' ? (hasPrev ? 900 : 400) : (hasPrev ? 450 : 180));
     thoughtTrTimer = setTimeout(() => {
       thoughtTrTimer = null;
       runThoughtTranslationNow(false, modeOverride, isPreview);
@@ -10178,8 +10254,14 @@ function pageInstallBeautifyRuntime(
 
   const scheduleHybridAiPolish = (text, delayMs = 2400) => {
     if (thoughtAiPolishTimer) { clearTimeout(thoughtAiPolishTimer); thoughtAiPolishTimer = null; }
-    const aiKey = `${getThoughtTrConfigSig('ai')}|${text}`;
-    if (thoughtTrCache.has(aiKey)) return;
+    const aiSig = getThoughtTrConfigSig('ai');
+    const aiKey = `${aiSig}|${text}`;
+    const fragments = reasoningFragmentsFn(text, true, THOUGHT_TR_MAX_CHARS).filter(f => f.complete);
+    const allAiReady = fragments.every(f => {
+      const hit = thoughtTrFragCache.get(`${aiSig}|${f.text}`);
+      return hit && hit.ok;
+    });
+    if (allAiReady) return;
     thoughtAiPolishTimer = setTimeout(() => {
       thoughtAiPolishTimer = null;
       if (disposed || (settings.thoughtTranslateMode || 'off') !== 'ai') return;
@@ -10191,6 +10273,7 @@ function pageInstallBeautifyRuntime(
       }
       thoughtTrDesiredMode = 'ai';
       thoughtTrDesiredKey = aiKey;
+      thoughtTrDesiredFinal = false;
       runThoughtTranslationNow(false, 'ai', false);
     }, delayMs);
   };
@@ -10326,40 +10409,31 @@ function pageInstallBeautifyRuntime(
     const isFinalText = !isWorking || viewingHistoryStep;
 
     if (rawThought && trMode !== 'off' && trView !== 'raw') {
-      const fullKey = `${getThoughtTrConfigSig(trMode)}|${rawThought}`;
-      const cachedFull = thoughtTrCache.get(fullKey);
-      if (cachedFull) {
-        thoughtTrDesiredKey = fullKey;
-        thoughtTrDesiredText = rawThought;
-        thoughtTrDesiredMode = trMode;
-        if (thoughtAiPolishTimer) { clearTimeout(thoughtAiPolishTimer); thoughtAiPolishTimer = null; }
-        if (thoughtTrState.key !== fullKey || thoughtTrState.pending || thoughtTrState.error) {
-          thoughtTrState = { ...cachedFull, pending: false, error: '' };
-        }
-      } else if (trMode === 'ai' && streamPolicy === 'hybrid' && !isFinalText) {
-        // Hybrid streaming: fast machine preview while growing, then AI polish after 2.4s settle or turn end
-        const mtKey = `${getThoughtTrConfigSig('machine')}|${rawThought}`;
-        const cachedMt = thoughtTrCache.get(mtKey);
-        if (cachedMt) {
-          if (thoughtTrState.key !== mtKey && thoughtTrState.key !== fullKey) {
-            thoughtTrState = { ...cachedMt, previewOnly: true, pending: false, error: '' };
+      const aiSig = getThoughtTrConfigSig('ai');
+      const mtSig = getThoughtTrConfigSig('machine');
+      const curSig = getThoughtTrConfigSig(trMode);
+      const fullKey = `${curSig}|${rawThought}`;
+      const mtKey = `${mtSig}|${rawThought}`;
+      const includeTail = isFinalText || streamPolicy !== 'hybrid';
+      const aiAssembled = trMode === 'ai' ? assembleThoughtFragments(rawThought, isFinalText, aiSig, { previewOnly: false, fallbackSig: mtSig, includeTail }) : null;
+      if (trMode === 'ai' && streamPolicy === 'hybrid' && !isFinalText && aiAssembled && aiAssembled.pending) {
+        // Hybrid streaming: fast machine preview per fragment while growing, then AI polish after settle or turn end
+        if (thoughtTrDesiredKey !== fullKey) {
+          if (mtKey !== thoughtTrDesiredKey) {
+            const keepsPrefix = Boolean(thoughtTrState.rawText && rawThought.startsWith(thoughtTrState.rawText.slice(0, Math.min(48, thoughtTrState.rawText.length))));
+            if (!keepsPrefix && !thoughtTrState.pending) {
+              thoughtTrState = { ...thoughtTrState, translated: '', rawText: '', skipped: false, fallback: false, fallbackReason: '', previewOnly: false, error: '' };
+            }
+            thoughtTrDesiredKey = mtKey;
+            thoughtTrDesiredText = rawThought;
+            thoughtTrDesiredMode = 'machine';
+            thoughtTrDesiredFinal = false;
+            scheduleThoughtTranslation({ force: false, modeOverride: 'machine', isPreview: true });
           }
-          thoughtTrDesiredText = rawThought;
-          thoughtTrDesiredMode = 'ai';
-          thoughtTrDesiredKey = fullKey;
-          scheduleHybridAiPolish(rawThought, 2400);
-        } else if (mtKey !== thoughtTrDesiredKey && fullKey !== thoughtTrDesiredKey) {
-          const keepsPrefix = Boolean(thoughtTrState.rawText && rawThought.startsWith(thoughtTrState.rawText.slice(0, Math.min(48, thoughtTrState.rawText.length))));
-          if (!keepsPrefix && !thoughtTrState.pending) {
-            thoughtTrState = { ...thoughtTrState, translated: '', rawText: '', skipped: false, fallback: false, fallbackReason: '', previewOnly: false, error: '' };
-          }
-          thoughtTrDesiredKey = mtKey;
-          thoughtTrDesiredText = rawThought;
-          thoughtTrDesiredMode = 'machine';
-          scheduleThoughtTranslation({ force: false, modeOverride: 'machine', isPreview: true });
           scheduleHybridAiPolish(rawThought, 2400);
         }
-      } else if (fullKey !== thoughtTrDesiredKey) {
+      } else if (fullKey !== thoughtTrDesiredKey || thoughtTrDesiredFinal !== isFinalText) {
+        const assembled = assembleThoughtFragments(rawThought, isFinalText, curSig, { previewOnly: false, includeTail });
         const keepsPrefix = Boolean(thoughtTrState.rawText && rawThought.startsWith(thoughtTrState.rawText.slice(0, Math.min(48, thoughtTrState.rawText.length))));
         if (!keepsPrefix && !thoughtTrState.pending) {
           thoughtTrState = { ...thoughtTrState, translated: '', rawText: '', skipped: false, fallback: false, fallbackReason: '', previewOnly: false, error: '' };
@@ -10367,8 +10441,13 @@ function pageInstallBeautifyRuntime(
         thoughtTrDesiredKey = fullKey;
         thoughtTrDesiredText = rawThought;
         thoughtTrDesiredMode = trMode;
+        thoughtTrDesiredFinal = isFinalText;
+        if (thoughtAiPolishTimer) { clearTimeout(thoughtAiPolishTimer); thoughtAiPolishTimer = null; }
+        if (!assembled.pending) {
+          thoughtTrState = { ...thoughtTrState, ...assembled, key: fullKey, rawText: rawThought, pending: false };
+        }
         const delayMs = isFinalText
-          ? 80
+          ? 60
           : (streamPolicy === 'settled' ? 2200 : -1);
         scheduleThoughtTranslation({ force: false, modeOverride: trMode, isPreview: false, delayMs });
       }
@@ -11037,7 +11116,8 @@ function pageInstallBeautifyRuntime(
     const text = rec.rawText;
     const mode = settings.thoughtTranslateMode || 'off';
     if (!text || mode === 'off') return;
-    const key = `${getThoughtTrConfigSig(mode)}|${text}`;
+    const sig = getThoughtTrConfigSig(mode);
+    const key = `${sig}|${text}`;
     if (!force) {
       const cached = thoughtTrCache.get(key);
       if (cached) {
@@ -11067,47 +11147,62 @@ function pageInstallBeautifyRuntime(
       rec.error = '';
       renderNativeThoughtOverlay(panel, rec);
 
-      invokeSidecarAsync({ action: 'translateThought', text, force }, 60000)
-        .then(res => {
+      translateThoughtFragments({
+        text,
+        isFinal: true,
+        mode,
+        force,
+        isPreview: false,
+        shouldStop: () => disposed || !panel.isConnected || runSeq !== rec.seq,
+        onUpdate: assembled => {
           if (disposed || !panel.isConnected || runSeq !== rec.seq) return;
-          rec.inflight = false;
-          rec.pending = false;
-          if (res && res.ok) {
-            const entry = {
-              key,
-              rawText: text,
-              translated: String(res.translated || ''),
-              engine: String(res.engine || mode),
-              route: String(res.route || ''),
-              fallback: Boolean(res.fallback),
-              fallbackReason: String(res.fallbackReason || ''),
-              skipped: Boolean(res.skipped),
-              pending: false,
-              previewOnly: false,
-              error: '',
-              latencyMs: Number(res.latencyMs) || 0,
-            };
-            putThoughtTrCache(key, entry);
-            rec.key = key;
-            rec.translated = entry.translated;
-            rec.engine = entry.engine;
-            rec.route = entry.route;
-            rec.fallback = entry.fallback;
-            rec.fallbackReason = entry.fallbackReason;
-            rec.skipped = entry.skipped;
-            rec.error = '';
-          } else {
-            rec.error = String(res?.error || '思考翻译失败');
-          }
+          rec.pending = assembled.pending;
+          rec.error = assembled.error || '';
+          rec.translated = assembled.translated;
+          rec.engine = assembled.engine;
+          rec.route = assembled.route;
+          rec.fallback = assembled.fallback;
+          rec.fallbackReason = assembled.fallbackReason;
+          rec.skipped = assembled.skipped;
           renderNativeThoughtOverlay(panel, rec);
-        })
-        .catch(err => {
-          if (disposed || !panel.isConnected || runSeq !== rec.seq) return;
-          rec.inflight = false;
-          rec.pending = false;
-          rec.error = String(err?.message || '思考翻译请求超时');
-          renderNativeThoughtOverlay(panel, rec);
-        });
+        },
+      }).then(assembled => {
+        if (disposed || !panel.isConnected || runSeq !== rec.seq) return;
+        rec.inflight = false;
+        rec.pending = false;
+        rec.key = assembled.error ? '' : key;
+        rec.error = assembled.error || '';
+        if (!assembled.error) {
+          const entry = {
+            key,
+            rawText: text,
+            translated: assembled.translated,
+            engine: assembled.engine || mode,
+            route: assembled.route || '',
+            fallback: assembled.fallback,
+            fallbackReason: assembled.fallbackReason,
+            skipped: assembled.skipped,
+            pending: false,
+            previewOnly: false,
+            error: '',
+            latencyMs: assembled.latencyMs || 0,
+          };
+          putThoughtTrCache(key, entry);
+          rec.translated = entry.translated;
+          rec.engine = entry.engine;
+          rec.route = entry.route;
+          rec.fallback = entry.fallback;
+          rec.fallbackReason = entry.fallbackReason;
+          rec.skipped = entry.skipped;
+        }
+        renderNativeThoughtOverlay(panel, rec);
+      }).catch(err => {
+        if (disposed || !panel.isConnected || runSeq !== rec.seq) return;
+        rec.inflight = false;
+        rec.pending = false;
+        rec.error = String(err?.message || '思考翻译请求超时');
+        renderNativeThoughtOverlay(panel, rec);
+      });
     }, delay);
   };
 
@@ -12470,7 +12565,7 @@ function pageInstallBeautifyRuntime(
   return true;
 }
 
-function buildRuntimeBundle(owner, initialSettings) {
+export function buildRuntimeBundle(owner, initialSettings) {
   const fnSrc = pageInstallBeautifyRuntime.toString();
   const qHelperSrc = inspectQueuedItemIsCompact.toString();
   const guardHelperSrc = evaluateAutoCompactGuard.toString();
@@ -12480,9 +12575,11 @@ function buildRuntimeBundle(owner, initialSettings) {
   const resolveLangSrc = resolveUiLanguage.toString();
   const translateUiSrc = translatePluginUiText.toString();
   const applyDomLangSrc = applyPluginDomLanguage.toString();
+  const fragHelperSrc = reasoningFragments.toString();
+  const assembleFragSrc = assembleThoughtFragmentsPure.toString();
   const dictSrc = JSON.stringify(ZH_EXACT) + JSON.stringify(ZH_PATTERNS) + JSON.stringify(ZH_ATTR_PATTERNS) + JSON.stringify(UI_EN_EXACT) + JSON.stringify(UI_EN_PATTERNS);
-  const hash = createHash('sha256').update(fnSrc + qHelperSrc + guardHelperSrc + styleHelperSrc + popoverLayoutHelperSrc + sidebarLayoutHelperSrc + resolveLangSrc + translateUiSrc + applyDomLangSrc + dictSrc).digest('hex').slice(0, 16);
-  const code = `(${fnSrc})(${Number(owner)},${JSON.stringify(hash)},${JSON.stringify(BINDING_NAME)},${JSON.stringify(ZH_EXACT)},${JSON.stringify(ZH_PATTERNS)},${JSON.stringify(ZH_ATTR_PATTERNS)},${JSON.stringify(initialSettings)},(${qHelperSrc}),(${guardHelperSrc}),(${styleHelperSrc}),(${popoverLayoutHelperSrc}),(${sidebarLayoutHelperSrc}),${JSON.stringify(UI_EN_EXACT)},${JSON.stringify(UI_EN_PATTERNS)},(${resolveLangSrc}),(${translateUiSrc}),(${applyDomLangSrc}))`;
+  const hash = createHash('sha256').update(fnSrc + qHelperSrc + guardHelperSrc + styleHelperSrc + popoverLayoutHelperSrc + sidebarLayoutHelperSrc + resolveLangSrc + translateUiSrc + applyDomLangSrc + fragHelperSrc + assembleFragSrc + dictSrc).digest('hex').slice(0, 16);
+  const code = `(${fnSrc})(${Number(owner)},${JSON.stringify(hash)},${JSON.stringify(BINDING_NAME)},${JSON.stringify(ZH_EXACT)},${JSON.stringify(ZH_PATTERNS)},${JSON.stringify(ZH_ATTR_PATTERNS)},${JSON.stringify(initialSettings)},(${qHelperSrc}),(${guardHelperSrc}),(${styleHelperSrc}),(${popoverLayoutHelperSrc}),(${sidebarLayoutHelperSrc}),${JSON.stringify(UI_EN_EXACT)},${JSON.stringify(UI_EN_PATTERNS)},(${resolveLangSrc}),(${translateUiSrc}),(${applyDomLangSrc}),(${fragHelperSrc}),(${assembleFragSrc}))`;
   return { code, hash };
 }
 

@@ -26,6 +26,9 @@
   - 合入 `smart-matrix` 路由策略（`ext_subagent_router.mjs`），按轮次轻量分流并保留本地思考强度与统一文案。
 - **🌐 思维链双模式实时翻译（PR #26）**：
   - 新增 `thought_translator.mjs`，支持「实时思维链卡片」与「原生折叠思考块」双模式翻译（机器翻译 / AI 翻译、译文/双语/原文切换、流式策略与多语言目标）。
+  - 机翻改用 Microsoft Edge Bing 端点（`edge.microsoft.com/translate/translatetext`，单次 POST JSON、免令牌抓取）为主路由、Google GTX POST 表单为备用，单请求上限 4000 字符，实测 230–550ms；代码块/行内代码用 `[[TAGn]]` 占位保护，响应丢失占位符时自动切换路由。
+  - 实时翻译改为片段级调度：只翻译新增/变化的段落并逐段缓存，不再每次重发整段思考；已译段落立即展示，未完成尾部保留原文；AI 混合模式先用机翻逐段预览，停顿或结束后再按片段用 AI 精修。
+  - 译文缓存持久化到 `thought-translator-cache.json`（原子写入，重启后自动复用）；新增「忠实直译」默认 AI 风格、`auto` 跟随界面语言目标语言与「机翻通道」（自动 / Bing Edge / Google）选择。
 - **📊 每周额度按会话与按天归因账本（PR #27）**：
   - 新增本地持久化快照账本（`quota-ledger.json`，含 Windows 原子写入兜底），跟踪每周额度池下降并按 `costUsd` 权重归因至当天与具体会话；「用量速览」、14 天趋势、热力图与「全部会话」同步展示实测/估算周额度百分比及按周额度排序。
 - **💰 修复 Gemini Helium 定价误匹配与 Fork 会话重复统计（Fixes #30）**：
@@ -358,20 +361,26 @@
 
 **Windows (PowerShell)：**
 ```powershell
-git clone https://github.com/hongyanmo/agy-beautify.git "$env:USERPROFILE\.gemini\config\plugins\agy-beautify"
+git clone https://github.com/DreamsTOF/agy-beautify.git "$env:USERPROFILE\.gemini\config\plugins\agy-beautify"
+```
+也可以使用仓库自带的一键安装脚本（自动备份旧版、校验 `plugin.json`，支持 git / 本地目录 / zip）：
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+# 或从压缩包安装
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -Source .\agy-beautify-v2.3.4-translator-fix.zip
 ```
 
 **macOS / Linux：**
 ```bash
-git clone https://github.com/hongyanmo/agy-beautify.git ~/.gemini/config/plugins/agy-beautify
+git clone https://github.com/DreamsTOF/agy-beautify.git ~/.gemini/config/plugins/agy-beautify
+# 或使用一键安装脚本
+bash install.sh
 ```
 
-### 方式二：下载 Release 压缩包手动安装
+### 方式二：下载压缩包一键安装
 
-1. 前往本仓库 **Releases** 页面下载最新安装包 **`agy-beautify-v2.2.1.zip`**。
-2. 解压到 Antigravity 插件目录，确保清单路径正确：
-   - Windows: `%USERPROFILE%\.gemini\config\plugins\agy-beautify\plugin.json`
-   - macOS / Linux: `~/.gemini/config/plugins/agy-beautify/plugin.json`
+1. 解压 `agy-beautify-v2.3.4-translator-fix.zip`（或直接保留 zip）。
+2. 运行 `install.ps1`（Windows）或 `install.sh`（macOS / Linux），脚本会自动安装到 Antigravity 插件目录并校验 `plugin.json`。
 3. 打开 Antigravity 并在左侧 **「自定义 / 插件」** 中启用 **AGY Beautify**，首次启动会自动弹出 **3 步模块化 DIY 欢迎向导**。
 
 ---
