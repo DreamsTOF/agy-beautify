@@ -222,7 +222,7 @@ git clone https://github.com/DreamsTOF/agy-beautify.git "$env:USERPROFILE\.gemin
 ```
 Or skip cloning entirely and run the one-click installer (backs up an existing install and verifies `plugin.json`):
 ```powershell
-irm https://raw.githubusercontent.com/DreamsTOF/agy-beautify/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/DreamsTOF/agy-beautify/main/install.ps1 -UseBasicParsing | iex
 ```
 Or run the bundled one-click installer (backs up an existing install, verifies `plugin.json`, supports git / local folder / zip):
 ```powershell
