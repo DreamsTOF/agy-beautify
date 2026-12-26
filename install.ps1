@@ -1,18 +1,18 @@
-﻿<#
+<#
 .SYNOPSIS
-  AGY Beautify 一键安装脚本（Windows PowerShell 5.1+ / PowerShell 7+）
+  AGY Beautify one-click installer (Windows PowerShell 5.1+ / PowerShell 7+).
 .DESCRIPTION
-  支持三种安装来源：
-    1) Git 仓库（默认）：从 GitHub 克隆到 Antigravity 插件目录，与官方 git clone 安装方式一致；
-    2) 本地目录：复制已解压的插件目录（自动排除 .git）；
-    3) 压缩包：解压 .zip 后安装。
-  安装前自动备份已有安装；安装后校验 plugin.json；失败时自动回滚备份。
+  Install from:
+    1) Git repository (default): clone https://github.com/DreamsTOF/agy-beautify.git
+    2) Local folder: copy an extracted plugin directory (excluding .git)
+    3) ZIP archive: extract and install
+  Backs up an existing install, verifies plugin.json, and rolls back on failure.
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\install.ps1
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File .\install.ps1 -Source .\agy-beautify-v2.3.4-translator-fix.zip
 .EXAMPLE
-  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/DreamsTOF/agy-beautify/main/install.ps1)))
+  irm https://raw.githubusercontent.com/DreamsTOF/agy-beautify/main/install.ps1 | iex
 #>
 [CmdletBinding()]
 param(
@@ -52,11 +52,11 @@ function Expand-ZipSafe([string]$zipPath, [string]$dest) {
 $backup = ''
 if (Test-Path -LiteralPath $Target) {
   if ($Force) {
-    Write-Host '[AGY Beautify] 删除已有安装（-Force）...' -ForegroundColor Yellow
+    Write-Host '[AGY Beautify] Removing existing install (-Force)...' -ForegroundColor Yellow
     Remove-Item -LiteralPath $Target -Recurse -Force
   } else {
     $backup = $Target + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
-    Write-Host "[AGY Beautify] 备份已有安装 -> $backup" -ForegroundColor Yellow
+    Write-Host "[AGY Beautify] Backing up existing install -> $backup" -ForegroundColor Yellow
     Move-Item -LiteralPath $Target -Destination $backup
   }
 }
@@ -84,10 +84,10 @@ try {
       Expand-ZipSafe $resolved $extract
       $inner = Join-Path $extract 'agy-beautify'
       if (Test-PluginManifest $inner) {
-        Move-Item -LiteralPath $inner -Destination $Target
+        Copy-Item -LiteralPath $inner -Destination $Target -Recurse -Force
         $installed = $true
       } elseif (Test-PluginManifest $extract) {
-        Move-Item -LiteralPath $extract -Destination $Target
+        Copy-Item -LiteralPath $extract -Destination $Target -Recurse -Force
         $installed = $true
       }
     }
@@ -95,34 +95,29 @@ try {
   if (-not $installed) {
     $gitCmd = Get-Command git -ErrorAction SilentlyContinue
     if (-not $gitCmd) {
-      throw '未找到 git，请先安装 Git for Windows，或改用压缩包：-Source <zip 路径>'
+      throw 'git not found. Install Git for Windows, or use -Source <zip path>.'
     }
-    $cloneDir = Join-Path $tmp 'clone'
     Write-Host "[AGY Beautify] git clone $Source ($Branch) ..." -ForegroundColor Cyan
-    & git clone --depth 1 --branch $Branch $Source $cloneDir
+    & git clone --depth 1 --branch $Branch $Source $Target
     if ($LASTEXITCODE -ne 0) {
-      # 分支不存在时退回默认分支
-      if (Test-Path -LiteralPath $cloneDir) { Remove-Item -LiteralPath $cloneDir -Recurse -Force }
-      & git clone --depth 1 $Source $cloneDir
-      if ($LASTEXITCODE -ne 0) { throw "git clone 失败（退出码 $LASTEXITCODE）" }
+      if (Test-Path -LiteralPath $Target) { Remove-Item -LiteralPath $Target -Recurse -Force }
+      & git clone --depth 1 $Source $Target
+      if ($LASTEXITCODE -ne 0) { throw "git clone failed (exit code $LASTEXITCODE)" }
     }
-    if (-not (Test-PluginManifest $cloneDir)) { throw '克隆结果缺少 agy-beautify 插件清单 plugin.json' }
-    Move-Item -LiteralPath $cloneDir -Destination $Target
     $installed = $true
   }
   if (-not $installed -or -not (Test-PluginManifest $Target)) {
-    throw "安装失败：$Target 中缺少有效的 plugin.json"
+    throw "Install failed: plugin.json is missing in $Target"
   }
-  Write-Host "[AGY Beautify] 安装成功 -> $Target" -ForegroundColor Green
-  Write-Host '下一步：关闭并重新启动 Antigravity；在侧栏 AGY Beautify -> 实时思维链翻译 中开启翻译。' -ForegroundColor Cyan
-  if ($backup) { Write-Host "旧版本已备份到：$backup" -ForegroundColor DarkGray }
+  Write-Host "[AGY Beautify] Installed -> $Target" -ForegroundColor Green
+  Write-Host 'Next: close and restart Antigravity, then enable translation in AGY Beautify -> Live Thought Chain Translation.' -ForegroundColor Cyan
+  if ($backup) { Write-Host "Previous version backed up to: $backup" -ForegroundColor DarkGray }
 } catch {
-  Write-Host "[AGY Beautify] 安装失败：$($_.Exception.Message)" -ForegroundColor Red
-  if (-not (Test-Path -LiteralPath $Target)) {
-    if ($backup -and (Test-Path -LiteralPath $backup)) {
-      Move-Item -LiteralPath $backup -Destination $Target -ErrorAction SilentlyContinue
-      Write-Host '[AGY Beautify] 已恢复原安装。' -ForegroundColor Yellow
-    }
+  Write-Host "[AGY Beautify] Install failed: $($_.Exception.Message)" -ForegroundColor Red
+  if (Test-Path -LiteralPath $Target) { Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction SilentlyContinue }
+  if ($backup -and (Test-Path -LiteralPath $backup)) {
+    Move-Item -LiteralPath $backup -Destination $Target -ErrorAction SilentlyContinue
+    Write-Host '[AGY Beautify] Previous install restored.' -ForegroundColor Yellow
   }
   throw
 } finally {

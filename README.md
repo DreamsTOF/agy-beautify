@@ -363,6 +363,11 @@
 ```powershell
 git clone https://github.com/DreamsTOF/agy-beautify.git "$env:USERPROFILE\.gemini\config\plugins\agy-beautify"
 ```
+```
+也可以完全不克隆仓库，直接用一键安装脚本（自动备份旧版、校验 `plugin.json`）：
+```powershell
+irm https://raw.githubusercontent.com/DreamsTOF/agy-beautify/main/install.ps1 | iex
+```
 也可以使用仓库自带的一键安装脚本（自动备份旧版、校验 `plugin.json`，支持 git / 本地目录 / zip）：
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
