@@ -1676,6 +1676,17 @@ function renderExtSubagent(data) {
 
   const chkAutoReuse = document.getElementById('chkExtAutoReuse');
   if (chkAutoReuse) chkAutoReuse.checked = ext.autoSessionReuse !== false;
+  const chkWakeup = document.getElementById('chkExtWakeup');
+  if (chkWakeup) chkWakeup.checked = ext.wakeupEnabled !== false;
+  const selDshTransport = document.getElementById('selExtDshTransport');
+  if (selDshTransport && document.activeElement !== selDshTransport) selDshTransport.value = ext.dshTransport || 'auto';
+  const wakeStatusTxt = document.getElementById('dshWakeupStatus');
+  if (wakeStatusTxt) {
+    const cap = ext.wakeupCapability || {};
+    const viaLabel = cap.via === 'bridge' ? 'Bridge → agentapi' : (cap.via === 'local-agentapi' ? '本地 agentapi' : '不可用');
+    const hookLabel = cap.preToolHookConfigured ? 'PreToolUse 所有权钩子已启用' : 'PreToolUse 所有权钩子未检测到';
+    wakeStatusTxt.textContent = (cap.enabled === false ? '已关闭' : (cap.nativePushAvailable ? '可用 ✓ ' + viaLabel : '不可用（' + viaLabel + '）')) + ' · ' + hookLabel;
+  }
   const warmTxt = document.getElementById('dshWarmSessionsTxt');
   const warmList = Array.isArray(ext.warmSessions) ? ext.warmSessions : [];
   if (warmTxt) {
@@ -3597,6 +3608,18 @@ for (const b of document.querySelectorAll('#segExtOrchMode button')) {
 
 document.getElementById('chkExtAutoReuse')?.addEventListener('change', async ev => {
   await post('/api/ext-subagent/config', { extSubagentAutoReuseSession: Boolean(ev.target.checked), conversationId: getExtConvId() });
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+document.getElementById('chkExtWakeup')?.addEventListener('change', async ev => {
+  await post('/api/ext-subagent/config', { extSubagentWakeup: Boolean(ev.target.checked), conversationId: getExtConvId() });
+  lastExtSubagentSig = '';
+  await refresh(false);
+});
+
+document.getElementById('selExtDshTransport')?.addEventListener('change', async ev => {
+  await post('/api/ext-subagent/config', { extSubagentDshTransport: ev.target.value, conversationId: getExtConvId() });
   lastExtSubagentSig = '';
   await refresh(false);
 });

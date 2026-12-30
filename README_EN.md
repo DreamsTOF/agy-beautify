@@ -19,6 +19,13 @@
 
 **AGY Beautify v2.3.4** is a zero-dependency, non-invasive, fully modular native plugin for **Google Antigravity 2.0** across **Windows, macOS, and Linux**. It never patches `app.asar` or client binaries, carries zero account-ban risk, and lets you enable or disable every single one of its **14 modules** with zero CSS/event residue.
 
+## Subagent Dispatch Upgrade (DSH ACP Persistent Sessions + Zero-Polling Native Wakeup)
+
+- **DSH ACP transport**: the DeepSeek Harness backend now speaks ACP (`dsh --profile acp`, ported from `agy-powertools-mods-agent-commander`) with streaming thought/tool events, `session/resume`, model & reasoning-effort options, permission-mode sync, and automatic model-pool inheritance from sibling DSH profiles. Default `auto` prefers ACP and falls back to the existing headless CLI; switch `auto / acp / headless` in the Subagent tab (advanced options).
+- **Zero-polling native wakeup**: ported from Powertools (`ext_wakeup.mjs` + PreToolUse ownership claims). Background `dsh_run` / `dsh_fanout` / `dsh_wait` calls arm wakeup and report `wakeArmed: true`; the main model should stop polling and end its turn, then Antigravity wakes the chat via `agentapi send-message` (`<SYSTEM_MESSAGE>`) when workers finish and `dsh_wait` collects every result in one call. When push is unavailable the result reports `wakeArmed: false` with a fallback reason; use one bounded wait or a single `schedule` timer instead of tight polling. Toggle it off in the Subagent tab.
+- **MCP tool surface**: keeps `dsh_run / dsh_fanout / dsh_wait / dsh_status / dsh_stop / dsh_info` and adds `dsh_ask` (read-only single-turn Q&A) and `dsh_list_workers` (active/recent workers, batches, wakeup capability). `dsh_run` adds `wait_ms / batch_id / notify_on_complete / wait_only`; `dsh_fanout` and `dsh_wait` add `notify_on_complete`.
+- **Hooks & updater**: the `hooks.json` PreToolUse matcher now covers every `dsh_*` tool and records owner claims under `wakeup/` (30s TTL); the updater defers updates while subagent workers are running or wakeup batches are pending.
+
 ## What's New in v2.3.4 (Conversational Subagent Sidebar, CoT Translator #26, Weekly Quota Ledger #27, Pricing/Fork Dedup #30, New-Chat Reset #29 & Account Baseline #28)
 
 - **💬 Conversational External Subagent Sidebar & Smart Matrix v2 (PR #25)**:

@@ -2213,7 +2213,7 @@ test('External CLI Subagent (DeepSeek Harness): state gating, permission ceiling
     const initRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }, { configDir: root });
     assert.equal(initRes.result.serverInfo.name, 'agy-dsh-subagent');
     const listRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { configDir: root });
-    assert.deepEqual(listRes.result.tools.map(t => t.name), ['dsh_run', 'dsh_fanout', 'dsh_wait', 'dsh_status', 'dsh_stop', 'dsh_info']);
+    assert.deepEqual(listRes.result.tools.map(t => t.name), ['dsh_run', 'dsh_fanout', 'dsh_wait', 'dsh_status', 'dsh_stop', 'dsh_info', 'dsh_ask', 'dsh_list_workers']);
 
     const callBlocked = await handleMcpJsonRpc({
       jsonrpc: '2.0',
@@ -6462,7 +6462,7 @@ test('DSH fanout & wait: batch protocol, queue helpers, MCP tools, hook gate and
 
     // 3. MCP tools/list exposes fanout & wait
     const listRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, { configDir: root });
-    assert.deepEqual(listRes.result.tools.map(t => t.name), ['dsh_run', 'dsh_fanout', 'dsh_wait', 'dsh_status', 'dsh_stop', 'dsh_info']);
+    assert.deepEqual(listRes.result.tools.map(t => t.name), ['dsh_run', 'dsh_fanout', 'dsh_wait', 'dsh_status', 'dsh_stop', 'dsh_info', 'dsh_ask', 'dsh_list_workers']);
     const fanoutTool = listRes.result.tools.find(t => t.name === 'dsh_fanout');
     assert.ok(fanoutTool.inputSchema.properties.tasks);
     assert.deepEqual(fanoutTool.inputSchema.required, ['tasks']);

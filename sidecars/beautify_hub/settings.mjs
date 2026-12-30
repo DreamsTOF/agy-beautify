@@ -344,6 +344,10 @@ const DEFAULT_SETTINGS = {
   extSubagentOrchestrationMode: "balanced",
   // 'balanced' | 'aggressive' | 'manual' | 'smart-matrix'
   extSubagentAutoReuseSession: true,
+  extSubagentWakeup: true,
+  // native zero-polling wakeup via Antigravity agentapi send-message
+  extSubagentDshTransport: "auto",
+  // 'auto' | 'acp' | 'headless' — DSH subagent transport (auto = ACP with headless fallback)
   extSubagentCustomDirective: "",
   extSubagentTimeoutSec: 360,
   extSubagentMaxConcurrent: 2,
@@ -1106,6 +1110,8 @@ function sanitizeSettings(raw) {
     extSubagentPermissionMode: oneOf(obj.extSubagentPermissionMode, ["read-only", "workspace-write", "danger-full-access"], DEFAULT_SETTINGS.extSubagentPermissionMode),
     extSubagentOrchestrationMode: oneOf(obj.extSubagentOrchestrationMode, ["balanced", "aggressive", "manual", "smart-matrix"], DEFAULT_SETTINGS.extSubagentOrchestrationMode),
     extSubagentAutoReuseSession: bool("extSubagentAutoReuseSession", DEFAULT_SETTINGS.extSubagentAutoReuseSession),
+    extSubagentWakeup: bool("extSubagentWakeup", DEFAULT_SETTINGS.extSubagentWakeup),
+    extSubagentDshTransport: oneOf(obj.extSubagentDshTransport, ["auto", "acp", "headless"], DEFAULT_SETTINGS.extSubagentDshTransport),
     extSubagentCustomDirective: typeof obj.extSubagentCustomDirective === "string" ? obj.extSubagentCustomDirective.trim().slice(0, 400) : DEFAULT_SETTINGS.extSubagentCustomDirective,
     extSubagentTimeoutSec: Math.round(clamp(obj.extSubagentTimeoutSec, 30, 900, DEFAULT_SETTINGS.extSubagentTimeoutSec)),
     extSubagentMaxConcurrent: Math.round(clamp(obj.extSubagentMaxConcurrent, 1, 16, DEFAULT_SETTINGS.extSubagentMaxConcurrent)),

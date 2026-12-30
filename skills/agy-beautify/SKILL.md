@@ -9,7 +9,7 @@ description: 管理与控制 AGY Beautify 全能模块化美化套件（首次�
 
 ## 快捷入口
 
-- **外部 CLI 子代理编排（DeepSeek Harness / `dsh`）**：内嵌会话级硬开关控制窗（附属于当前对话底栏 `🤖 DSH` 按钮 + 侧边栏「子代理」页），自动识别本机 DeepSeek Harness 桌面内置 CLI 与已登录账号（零弹窗、免全局安装、免填 API Key 亦可复用登录态）。开启后通过 `PreInvocation` Hook + `agy-dsh-subagent` MCP 工具（`dsh_run` / `dsh_status` / `dsh_stop` / `dsh_info`）让主模型按需把重度代码调研、批量编写与长链路排错派发给 DeepSeek CLI 以节省主模型 Token；关闭后由 `PreToolUse` Hook 与 MCP 双层硬拦截，仅允许 Antigravity 内置子代理。支持只读/工作区可写/自动三档权限上限、流式日志与一键强杀进程树。
+- **外部 CLI 子代理编排（DeepSeek Harness / `dsh`）**：内嵌会话级硬开关控制窗（附属于当前对话底栏 `🤖 DSH` 按钮 + 侧边栏「子代理」页），自动识别本机 DeepSeek Harness 桌面内置 CLI 与已登录账号（零弹窗、免全局安装、免填 API Key 亦可复用登录态）。开启后通过 `PreInvocation` Hook + `agy-dsh-subagent` MCP 工具（`dsh_run` / `dsh_fanout` / `dsh_wait` / `dsh_status` / `dsh_stop` / `dsh_info` / `dsh_ask` / `dsh_list_workers`）让主模型按需把重度代码调研、批量编写与长链路排错派发给 DeepSeek Harness，以节省主模型 Token；DSH 默认走 ACP 持久会话（`dsh --profile acp`，流式思考/工具事件、`session/resume`、模型与推理强度配置），失败可回退 Headless CLI。批量/后台派发会武装零轮询原生唤醒：结果返回 `wakeArmed: true` 时主模型应停止轮询并结束本轮，等待 Antigravity `<SYSTEM_MESSAGE>` 唤醒后用 `dsh_wait` 一次性收口；`wakeArmed: false` 时改用单次有界等待或一个 `schedule` 定时器。关闭总开关后由 `PreToolUse` Hook 与 MCP 双层硬拦截，仅允许 Antigravity 内置子代理；支持只读/工作区可写/自动三档权限上限、流式日志与一键强杀进程树。
 
 - **全功能模块化 DIY & 首次安装欢迎向导**：首次安装自动弹出 3 步液态玻璃向导（① 欢迎介绍与冲突预检 → ② 13 项功能模块 DIY 勾选与一键方案 → ③ 插件冲突检测报告与一键避让）；关闭「外观美化」等任意模块即彻底移除对应样式注入与事件监听，实现零残留共存。
 - **官方版本状态 & 一键安全模式/卸载**：自动识别 Windows / macOS / Linux 官方客户端版本与页面 DOM 锚点健康状态；遇到官方大版本更新异常可一键进入「安全模式」（13 项模块全部静音）或「一键彻底卸载」（自动还原快捷方式/环境变量、零残留）。

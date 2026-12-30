@@ -19,6 +19,13 @@
 
 **AGY Beautify v2.3.4** 是一款专为 **Google Antigravity 2.0** 打造的纯原生、零侵入模块化美化与效率套件：支持 **Windows / macOS / Linux** 全平台，零第三方依赖，不修改客户端 `app.asar` 与任何程序文件，**零封号风险**；全部 **14 项功能**均可按需自由勾选 DIY，关闭即零残留，卸载一键还原。
 
+## 子代理派发升级（DSH ACP 持久会话 + 零轮询原生唤醒）
+
+- **DSH ACP 持久会话**：DeepSeek Harness 后端新增 ACP 传输（`dsh --profile acp`，移植自 `agy-powertools-mods-agent-commander`），支持流式思考/工具事件、`session/resume` 续跑、模型与推理强度配置、权限模式同步，并自动合并桌面端 profile 的模型池；默认 `auto`（优先 ACP，失败/关闭时回退现有 Headless CLI），可在侧栏「子代理」页高级选项切换 `auto / acp / headless`。
+- **零轮询原生唤醒**：移植 Powertools 唤醒状态机（`ext_wakeup.mjs` + PreToolUse 所有权绑定）。`dsh_run` / `dsh_fanout` / `dsh_wait` 在后台派发时自动武装唤醒；返回 `wakeArmed: true` 时主模型直接结束本轮，子代理完成后通过 Antigravity `agentapi send-message` 自动唤醒会话（`<SYSTEM_MESSAGE>`），再用 `dsh_wait` 一次性收口；原生推送不可用时返回 `wakeArmed: false` 与回退原因，提示改用有界等待或单个 `schedule` 定时器，禁止紧轮询。可在侧栏关闭该开关。
+- **MCP 工具面**：保留 `dsh_run / dsh_fanout / dsh_wait / dsh_status / dsh_stop / dsh_info`，新增 `dsh_ask`（只读单轮快问）与 `dsh_list_workers`（运行中/最近 worker、批次与唤醒能力）；`dsh_run` 新增 `wait_ms / batch_id / notify_on_complete / wait_only`，`dsh_fanout` / `dsh_wait` 新增 `notify_on_complete`。
+- **钩子与更新器**：`hooks.json` 的 PreToolUse matcher 覆盖全部 `dsh_*` 工具并在调用前记录 owner claim（仅内存外写到配置目录 `wakeup/`，30s TTL）；更新器在存在运行中子代理或待完成唤醒批次时自动暂缓更新。
+
 ## v2.3.4 更新说明（外部子代理对话侧栏 / 思维链翻译 #26 / 周额度归因 #27 / 定价与 Fork 去重 #30 / 新建对话重置 #29 / 账号基准线 #28）
 
 - **💬 微信式外部子代理对话侧栏 & Smart Matrix v2 智能路由（PR #25）**：

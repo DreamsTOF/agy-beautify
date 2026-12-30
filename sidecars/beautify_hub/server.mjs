@@ -177,6 +177,25 @@ const extSubagent = createExtSubagentManager({
 });
 extSubagent.syncFromSettings(settingsStore.read());
 
+function hasActiveExternalWork() {
+  let activeWorkers = 0;
+  let armedWakeups = 0;
+  try {
+    activeWorkers = Number(extSubagent.getSnapshot().runningCount) || 0;
+    const wakeDir = join(getConfigDir(), 'wakeup', 'batches');
+    if (existsSync(wakeDir)) {
+      for (const name of readdirSync(wakeDir)) {
+        if (!name.endsWith('.json')) continue;
+        try {
+          const b = JSON.parse(readFileSync(join(wakeDir, name), 'utf8'));
+          if (b && (b.state === 'armed' || b.state === 'claimed' || b.state === 'dispatching')) armedWakeups += 1;
+        } catch {}
+      }
+    }
+  } catch {}
+  return { activeWorkers, armedWakeups, busy: activeWorkers > 0 || armedWakeups > 0 };
+}
+
 const thoughtTranslator = createThoughtTranslator({
   configDir: getConfigDir(),
   getProxyUrl: async () => {
@@ -1487,6 +1506,8 @@ function handleInvoke(payload = {}) {
     if (typeof payload.routingPolicy === 'string') patch.extSubagentRoutingPolicy = payload.routingPolicy;
     if (typeof payload.orchestrationMode === 'string') patch.extSubagentOrchestrationMode = payload.orchestrationMode;
     if (typeof payload.autoSessionReuse === 'boolean') patch.extSubagentAutoReuseSession = payload.autoSessionReuse;
+    if (typeof payload.wakeup === 'boolean') patch.extSubagentWakeup = payload.wakeup;
+    if (typeof payload.dshTransport === 'string') patch.extSubagentDshTransport = payload.dshTransport;
     if (typeof payload.customDirective === 'string') patch.extSubagentCustomDirective = payload.customDirective;
     if (typeof payload.authMode === 'string') patch.extSubagentAuthMode = payload.authMode;
     if (typeof payload.dshCliPath === 'string') patch.extSubagentDshPath = payload.dshCliPath.trim();
@@ -1803,6 +1824,10 @@ function handleInvoke(payload = {}) {
     });
   }
   if (action === 'installUpdate') {
+    const busy = hasActiveExternalWork();
+    if (busy.busy) {
+      return { message: `当前有 ${busy.activeWorkers} 个外部子代理运行中、${busy.armedWakeups} 个唤醒批次待完成，已暂缓自动更新；请等待任务结束或停止后再试。`, isError: false, deferred: true };
+    }
     return updater.installUpdate().then(res => {
       void injectorRef?.tick();
       return { message: res.message, isError: !res.ok };
@@ -2170,6 +2195,8 @@ if (isMain) {
       if (data?.extSubagentMaxConcurrent !== undefined) patch.extSubagentMaxConcurrent = Number(data.extSubagentMaxConcurrent);
       if (data?.extSubagentCooldownSec !== undefined) patch.extSubagentCooldownSec = Number(data.extSubagentCooldownSec);
       if (typeof data?.extSubagentShowDrawer === 'boolean') patch.extSubagentShowDrawer = data.extSubagentShowDrawer;
+      if (typeof data?.extSubagentWakeup === 'boolean') patch.extSubagentWakeup = data.extSubagentWakeup;
+      if (typeof data?.extSubagentDshTransport === 'string') patch.extSubagentDshTransport = data.extSubagentDshTransport;
 
       const { convId, strict } = resolveLiveConv(data?.conversationId || '');
       if (data?.sessionOverride === 'on' || data?.sessionOverride === true) {
@@ -2619,6 +2646,10 @@ if (isMain) {
     }, 'POST');
 
     app.api('/api/update/install', async () => {
+      const busy = hasActiveExternalWork();
+      if (busy.busy) {
+        return { ok: false, deferred: true, message: `当前有 ${busy.activeWorkers} 个外部子代理运行中、${busy.armedWakeups} 个唤醒批次待完成，已暂缓自动更新；请等待任务结束或停止后再试。`, update: updater.getState() };
+      }
       const res = await updater.installUpdate();
       void injector.tick();
       return { ...res, update: updater.getState() };

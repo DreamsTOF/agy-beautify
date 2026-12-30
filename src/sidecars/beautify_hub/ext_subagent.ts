@@ -10,6 +10,20 @@ import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { rawFs, withNoAsar } from './raw_fs.mjs';
 import { getConfigDir } from './settings.mjs';
+import { isDshAcpInstalled, runDshAcpTurn } from './dsh_acp.mjs';
+import {
+  allocateBatchId,
+  createOrUpdateBatch,
+  evaluateBatchWakeup,
+  handleSidecarExternalWake,
+  isAgentApiWakeAvailable,
+  isPreToolHookConfigured,
+  listArmedBatchesForSession,
+  markBatchAcked,
+  markBatchDispatched,
+  recordBatchMemberResult,
+  suppressBatchesForShutdown,
+} from './ext_wakeup.mjs';
 import {
   CODEX_DEFAULT_MODELS,
   OPENAI_API_PRESETS,
@@ -140,6 +154,8 @@ export const DEFAULT_EXT_SUBAGENT_STATE = {
   modelRoutingPolicy: 'orchestrator-free',
   orchestrationMode: 'balanced',
   autoSessionReuse: true,
+  dshTransport: 'auto',
+  wakeupEnabled: true,
   customDirective: '',
   allowedModels: [],
   rolePresets: DEFAULT_ROLE_PRESETS,
@@ -583,6 +599,8 @@ export function sanitizeExtSubagentState(raw) {
     modelRoutingPolicy: sanitizeRoutingPolicy(obj.modelRoutingPolicy, 'orchestrator-free'),
     orchestrationMode: sanitizeOrchestrationMode(obj.orchestrationMode, 'balanced'),
     autoSessionReuse: obj.autoSessionReuse !== false,
+    dshTransport: ['auto', 'acp', 'headless'].includes(obj.dshTransport) ? obj.dshTransport : 'auto',
+    wakeupEnabled: obj.wakeupEnabled !== false,
     customDirective: typeof obj.customDirective === 'string' ? obj.customDirective.trim().slice(0, 400) : '',
     allowedModels,
     rolePresets: sanitizeRolePresets(obj.rolePresets),
@@ -1953,6 +1971,7 @@ export function createExtSubagentManager({
   onChanged = null,
   httpRequestImpl = null,
   requestJsonImpl = null,
+  wakeImpl = null,
 } = {}) {
   const statePath = getExtSubagentStatePath(configDir);
   const bridgePath = getExtSubagentBridgePath(configDir);
@@ -2112,6 +2131,11 @@ export function createExtSubagentManager({
       if (typeof s.extSubagentPermissionMode === 'string' && cur.permissionMode !== s.extSubagentPermissionMode) patch.permissionMode = s.extSubagentPermissionMode;
       if (typeof s.extSubagentOrchestrationMode === 'string' && cur.orchestrationMode !== s.extSubagentOrchestrationMode) patch.orchestrationMode = s.extSubagentOrchestrationMode;
       if (typeof s.extSubagentAutoReuseSession === 'boolean' && cur.autoSessionReuse !== s.extSubagentAutoReuseSession) patch.autoSessionReuse = s.extSubagentAutoReuseSession;
+      if (typeof s.extSubagentDshTransport === 'string') {
+        const nextTransport = ['auto', 'acp', 'headless'].includes(s.extSubagentDshTransport) ? s.extSubagentDshTransport : 'auto';
+        if ((cur.dshTransport || 'auto') !== nextTransport) patch.dshTransport = nextTransport;
+      }
+      if (typeof s.extSubagentWakeup === 'boolean' && (cur.wakeupEnabled !== false) !== s.extSubagentWakeup) patch.wakeupEnabled = s.extSubagentWakeup;
       if (typeof s.extSubagentCustomDirective === 'string' && cur.customDirective !== s.extSubagentCustomDirective) patch.customDirective = s.extSubagentCustomDirective;
       if (Number.isFinite(Number(s.extSubagentTimeoutSec)) && cur.timeoutSec !== Math.round(Number(s.extSubagentTimeoutSec))) patch.timeoutSec = Math.round(Number(s.extSubagentTimeoutSec));
       if (Number.isFinite(Number(s.extSubagentMaxConcurrent)) && cur.maxConcurrent !== Math.round(Number(s.extSubagentMaxConcurrent))) patch.maxConcurrent = Math.round(Number(s.extSubagentMaxConcurrent));
@@ -2254,6 +2278,135 @@ export function createExtSubagentManager({
       if (!jobWaiters.has(jobId)) jobWaiters.set(jobId, []);
       jobWaiters.get(jobId).push(done);
     });
+  };
+
+  const pluginRootDir = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+
+  // In beautify, wakeup batch members are job ids (`dsh-*`, `cdx-*`, `api-*`).
+  const dispatchSidecarWake = async payload => {
+    const args = { dataDir: configDir, batchId: payload.batchId, generation: Number(payload.generation), wakeToken: payload.wakeToken, env: process.env };
+    return typeof wakeImpl === 'function' ? await wakeImpl(args) : await handleSidecarExternalWake(args);
+  };
+
+  const mapJobStatusToWakeup = status => {
+    if (status === 'completed') return 'completed';
+    if (status === 'error') return 'failed';
+    if (status === 'timeout') return 'timeout';
+    if (status === 'aborted') return 'aborted';
+    return '';
+  };
+
+  const getWakeupCapabilitySync = () => {
+    const st = readExtSubagentState(statePath);
+    const enabled = st.wakeupEnabled !== false;
+    const agentApiAvailable = isAgentApiWakeAvailable(process.env);
+    let bridgeReady = false;
+    try { bridgeReady = Boolean(readBridgeConnection(configDir)); } catch {}
+    let hookConfigured = false;
+    try { hookConfigured = isPreToolHookConfigured(pluginRootDir); } catch {}
+    const via = bridgeReady ? 'bridge' : (agentApiAvailable ? 'local-agentapi' : 'none');
+    return {
+      enabled,
+      nativePushAvailable: enabled && (agentApiAvailable || bridgeReady),
+      via,
+      bridgeReady,
+      agentApiAvailable,
+      preToolHookConfigured: hookConfigured,
+    };
+  };
+
+  const armBatchWakeup = async ({ batchId = '', jobIds = [], until = 'all', conversationId = '', ownerVerified = false, notifyOnComplete = true, role = '' } = {}) => {
+    const st = readExtSubagentState(statePath);
+    const dataDir = configDir;
+    const cleanBatchId = String(batchId || '').trim() || allocateBatchId();
+    const ids = (Array.isArray(jobIds) ? jobIds : []).map(x => String(x || '').trim()).filter(Boolean);
+    if (!ids.length) return { ok: false, error: 'jobIds required' };
+    const members = ids.map(jid => {
+      const j = jobs.get(jid);
+      return { sessionId: jid, runId: '', role: String(j?.role || role || '').slice(0, 60) };
+    });
+    const statuses = {};
+    for (const m of members) {
+      const j = jobs.get(m.sessionId);
+      const terminal = mapJobStatusToWakeup(j?.status);
+      if (terminal) statuses[m.sessionId] = { sessionId: m.sessionId, status: terminal, role: m.role };
+    }
+    const doneCount = Object.keys(statuses).length;
+    const effUntil = until === 'any' ? 'any' : 'all';
+    const reached = effUntil === 'any' ? doneCount >= 1 : doneCount === members.length;
+    if (reached) {
+      return { ok: true, batch_id: cleanBatchId, until: effUntil, reached: true, armed: false, wakeArmed: false, wakeMode: 'completed', pendingCount: 0, completedCount: doneCount, ready: Object.values(statuses) };
+    }
+    const cap = getWakeupCapabilitySync();
+    const wakeEnabled = st.wakeupEnabled !== false;
+    const wantNotify = notifyOnComplete !== false && wakeEnabled && cap.nativePushAvailable;
+    let fallbackReason = '';
+    if (notifyOnComplete === false) fallbackReason = 'notify_disabled';
+    else if (!wakeEnabled) fallbackReason = 'setting_disabled';
+    else if (!ownerVerified || String(conversationId || '').trim() === '') fallbackReason = 'owner_unverified';
+    else if (!cap.nativePushAvailable) fallbackReason = 'wakeup_unavailable';
+    let record = null;
+    try {
+      record = createOrUpdateBatch({ dataDir, batchId: cleanBatchId, members, until: effUntil, ownerConversationId: conversationId, ownerVerified, notifyOnComplete: wantNotify });
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+    for (const m of members) {
+      const terminal = mapJobStatusToWakeup(jobs.get(m.sessionId)?.status);
+      if (terminal) {
+        try { recordBatchMemberResult({ dataDir, batchId: cleanBatchId, generation: record.generation, member: m, status: terminal, role: m.role }); } catch {}
+      }
+    }
+    const armed = record?.state === 'armed';
+    return {
+      ok: true,
+      batch_id: cleanBatchId,
+      until: effUntil,
+      reached: false,
+      armed,
+      wakeArmed: armed,
+      wakeMode: armed ? 'push' : 'fallback',
+      wakeFallbackReason: armed ? '' : (fallbackReason || String(record?.state || 'fallback')),
+      pendingCount: members.length - doneCount,
+      completedCount: doneCount,
+      ready: Object.values(statuses),
+    };
+  };
+
+  const dispatchWakeupsForJob = async job => {
+    if (!job || job.isPing) return;
+    const st = readExtSubagentState(statePath);
+    if (st.wakeupEnabled === false) return;
+    if (!mapJobStatusToWakeup(job.status)) return;
+    const dataDir = configDir;
+    let armed = [];
+    try { armed = listArmedBatchesForSession({ dataDir, sessionId: job.jobId }); } catch { return; }
+    for (const batch of Array.isArray(armed) ? armed : []) {
+      try {
+        const members = Array.isArray(batch.members) ? batch.members : [];
+        const ownMember = members.find(m => m?.sessionId === job.jobId);
+        const ownStatus = mapJobStatusToWakeup(job.status);
+        if (ownMember && ownStatus) {
+          // Persist this completion on the batch record so a later evaluation (even
+          // after the in-memory job is evicted) still counts this member as ready.
+          try { recordBatchMemberResult({ dataDir, batchId: batch.batchId, generation: batch.generation, member: ownMember, status: ownStatus, role: ownMember.role || job.role || '' }); } catch {}
+        }
+        const memberStatuses = {};
+        for (const m of members) {
+          const j = m.sessionId === job.jobId ? job : jobs.get(m.sessionId);
+          const s = mapJobStatusToWakeup(j?.status);
+          if (s) memberStatuses[m.sessionId] = { sessionId: m.sessionId, status: s, role: m.role };
+        }
+        const evalRes = evaluateBatchWakeup({ dataDir, batchId: batch.batchId, memberStatuses });
+        if (!evalRes?.shouldDispatch) continue;
+        const wakeRes = await dispatchSidecarWake({ batchId: evalRes.batchId, generation: evalRes.generation, wakeToken: evalRes.wakeToken });
+        if (!wakeRes?.ok) {
+          try {
+            markBatchDispatched({ dataDir, batchId: evalRes.batchId, generation: evalRes.generation, ok: false, error: wakeRes?.error || `wake HTTP ${wakeRes?.status || 'error'}`, undelivered: true });
+          } catch {}
+        }
+      } catch {}
+    }
   };
 
   const runTask = async ({
@@ -2695,6 +2848,7 @@ export function createExtSubagentManager({
         }
         persistHistory();
         emitChanged(true);
+        void dispatchWakeupsForJob(job);
         const snap = formatJobSummary(job);
         resolveJobWaiters(job);
         resolveCompletion(snap);
@@ -2926,6 +3080,122 @@ export function createExtSubagentManager({
           }
         });
         return;
+      }
+
+      // Branch D: DeepSeek Harness ACP persistent session (`dsh --profile acp`)
+      if (effBackend === 'deepseek-harness' && state.dshTransport !== 'headless') {
+        // Pass the launcher/shim command (e.g. dsh.cmd) rather than a resolved raw
+        // executable: the ACP module parses the shim itself to inject
+        // --expose-internals <cli.js> and ELECTRON_RUN_AS_NODE for desktop builds.
+        const acpCandidates = [detected?.displayPath, detected?.binPath, 'dsh', (spec && spec.command) || detected?.exePath].filter(Boolean);
+        let acpCheck = { installed: false };
+        let acpCmd = '';
+        for (const cand of acpCandidates) {
+          const chk = isDshAcpInstalled(cand);
+          if (chk.installed) { acpCheck = chk; acpCmd = cand; break; }
+        }
+        if (acpCheck.installed) {
+          const ac = new AbortController();
+          runningProcs.set(jobId, { abortController: ac, pid: 0, job });
+          emitChanged(true);
+          (async () => {
+            const acpRes = await runDshAcpTurn({
+              cwd: resolvedCwd,
+              prompt: composedPrompt,
+              permission: effPerm,
+              sessionId: effectiveSessionId || '',
+              model: makeModelKey(effProvider, effModel),
+              reasoningEffort: effReasoningEffort,
+              dshCommand: acpCmd,
+              dshHome: detected?.dshHome || undefined,
+              dataDir: join(configDir, 'dsh-acp'),
+              additionalDirectories: Array.isArray(extraDirs) ? extraDirs : [],
+              timeoutMs: effTimeoutMs,
+              idleTimeoutMs: Math.max(30_000, Math.min(effTimeoutMs, 180_000)),
+              signal: ac.signal,
+              onSessionCreated: sid => {
+                if (!sid) return;
+                job.sessionId = sid;
+                if (!activeSessionIds.has(sid)) activeSessionIds.add(sid);
+                job.phase = 'session_ready';
+                pushJobEvent(job, 'status', 'DSH ACP 会话就绪', sid);
+                emitChanged(false);
+              },
+              onText: chunk => {
+                if (!chunk) return;
+                accumulatedText += String(chunk);
+                job.phase = 'responding';
+                pushJobEvent(job, 'text', '生成回复', String(chunk));
+                emitChanged(false);
+              },
+              onThought: chunk => {
+                if (!chunk) return;
+                job.phase = 'thinking';
+                if (job.reasoningEffort === 'standard') job.reasoningEffort = 'deep';
+                pushJobEvent(job, 'thinking', `思考中 (Step ${job.step || 1})`, String(chunk));
+                emitChanged(false);
+              },
+              onToolCall: info => {
+                toolCallCount += 1;
+                job.step = Math.max(Number(job.step) || 0, toolCallCount);
+                job.phase = `tool:${info?.title || 'call'}`;
+                const argPreview = info?.rawInput ? JSON.stringify(info.rawInput).slice(0, 220) : '';
+                pushJobEvent(job, 'tool_call', `调用工具 ${info?.title || ''}`, argPreview);
+                emitChanged(false);
+              },
+              onToolResult: (callId, status, preview) => {
+                const okStr = status === 'completed' ? '完成' : String(status || '');
+                pushJobEvent(job, 'tool_result', `工具返回 (${okStr})`, String(preview || '').slice(0, 220));
+                emitChanged(false);
+              },
+              onUsage: u => {
+                if (!u) return;
+                job.usage.inputTokens = Number(u.inputTokens) || 0;
+                job.usage.outputTokens = Number(u.outputTokens) || 0;
+                job.usage.cacheReadTokens = Number(u.cachedInputTokens) || 0;
+                job.usage.totalTokens = Number(u.totalTokens) || 0;
+                emitChanged(false);
+              },
+            });
+            if (settled) return;
+            if (job.status === 'aborted') {
+              finish('aborted', job.error || '用户手动中止');
+              return;
+            }
+            if (acpRes?.sessionId) job.sessionId = acpRes.sessionId;
+            if (acpRes?.usage) {
+              job.usage.inputTokens = Number(acpRes.usage.inputTokens) || job.usage.inputTokens || 0;
+              job.usage.outputTokens = Number(acpRes.usage.outputTokens) || job.usage.outputTokens || 0;
+              job.usage.cacheReadTokens = Number(acpRes.usage.cachedInputTokens) || job.usage.cacheReadTokens || 0;
+              job.usage.totalTokens = Number(acpRes.usage.totalTokens) || job.usage.totalTokens || 0;
+            }
+            if (acpRes?.ok) {
+              if (acpRes.outputText) job.finalText = redactSecrets(acpRes.outputText, allSecretsToRedact());
+              else if (accumulatedText.trim()) job.finalText = redactSecrets(accumulatedText.trim(), allSecretsToRedact());
+              if (acpRes.model) job.modelName = job.modelName || acpRes.model;
+              const cPct = computeCacheHitPct(job.usage);
+              pushJobEvent(job, 'status', '执行完成', `总计 ${job.usage.totalTokens} tok (输入缓存 ${cPct}% · ${job.usage.cacheReadTokens}/${computePromptTokens(job.usage)})`);
+              finish('completed');
+            } else if (acpRes?.timedOut) {
+              pushJobEvent(job, 'error', '执行超时，已自动中止', acpRes.error || '');
+              finish('timeout', acpRes.error || `外部子代理执行超时（>${Math.round(effTimeoutMs / 1000)}s）`);
+            } else if (acpRes?.aborted) {
+              finish('aborted', acpRes.error || job.error || '用户手动中止');
+            } else {
+              const acpErr = acpRes?.error || 'DSH ACP 执行失败';
+              job.error = redactSecrets(acpErr, allSecretsToRedact());
+              pushJobEvent(job, 'error', 'DSH ACP 执行失败', job.error);
+              finish('error', job.error);
+            }
+          })().catch(err => {
+            if (settled) return;
+            const msg = err?.message || String(err);
+            if (job.status === 'aborted') { finish('aborted', job.error || '用户手动中止'); return; }
+            pushJobEvent(job, 'error', 'DSH ACP 异常', msg);
+            finish('error', msg);
+          });
+          return;
+        }
       }
 
       // Branch B: Official OpenAI Codex CLI (`codex exec --json`)
@@ -3482,6 +3752,9 @@ export function createExtSubagentManager({
     const detail = members.map(m => formatBatchMember(m, { includeResults, maxOutputChars }));
     const pending = st.statuses.filter(s => s === 'running' || s === 'queued').length;
     const failed = st.statuses.filter(s => ['failed', 'timeout', 'error', 'aborted'].includes(s)).length;
+    if (st.reached && batch?.batchId) {
+      try { markBatchAcked({ dataDir: configDir, batchId: batch.batchId }); } catch {}
+    }
     return {
       ok: true,
       batch_id: batch?.batchId || '',
@@ -3502,6 +3775,7 @@ export function createExtSubagentManager({
     const batch = batches.get(id);
     if (!batch) return { ok: false, error: `未找到批次 ${id}` };
     batch.stopped = true;
+    try { suppressBatchesForShutdown({ dataDir: configDir, batchIds: [id] }); } catch {}
     let stopped = 0;
     for (const m of batch.members) {
       const job = jobs.get(m.jobId);
@@ -3926,6 +4200,9 @@ export function createExtSubagentManager({
       anyBackendReady,
       lastPing: lastPingResult,
       bridgeReady: Boolean(bridgeInfo?.port),
+      dshTransport: state.dshTransport || 'auto',
+      wakeupEnabled: state.wakeupEnabled !== false,
+      wakeupCapability: getWakeupCapabilitySync(),
       batches: listBatches({ conversationId: cid, limit: 10 }),
       runningCount: runningJobs.length,
       convJobs,
@@ -4020,6 +4297,10 @@ export function createExtSubagentManager({
         } else if (urlPath === '/bridge/stop') {
           const batchId = String(payload.batchId || '').trim();
           sendJson(200, batchId ? stopBatch(batchId) : stopJob(payload.jobId || ''));
+        } else if (urlPath === '/bridge/wake') {
+          sendJson(200, await dispatchSidecarWake(payload));
+        } else if (urlPath === '/bridge/wake/arm') {
+          sendJson(200, await armBatchWakeup(payload));
         } else if (urlPath === '/bridge/reset-sessions') {
           sendJson(200, resetStickySessions(payload.conversationId || ''));
         } else {
@@ -4044,6 +4325,7 @@ export function createExtSubagentManager({
 
   const stopBridge = async () => {
     stopAllJobs();
+    try { suppressBatchesForShutdown({ dataDir: configDir, sessionIds: [...jobs.keys()] }); } catch {}
     if (notifyTimer) { clearTimeout(notifyTimer); notifyTimer = null; }
     try {
       const cur = readBridgeConnection(configDir);
@@ -4116,6 +4398,9 @@ export function createExtSubagentManager({
     },
     clearFinishedJobs,
     getSnapshot,
+    getWakeupCapability: getWakeupCapabilitySync,
+    armBatchWakeup,
+    dispatchWakeupsForJob,
     startBridge,
     stopBridge,
   };

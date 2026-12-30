@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
 import {
   bridgeHttpRequest,
@@ -12,6 +13,12 @@ import {
   readBridgeConnection,
   readExtSubagentState
 } from "../sidecars/beautify_hub/ext_subagent.mjs";
+import {
+  handleSidecarExternalWake,
+  isAgentApiWakeAvailable,
+  isPreToolHookConfigured,
+  resolveVerifiedWakeOwner
+} from "../sidecars/beautify_hub/ext_wakeup.mjs";
 import { ensureLoopbackNoProxy } from "../sidecars/beautify_hub/loopback_fetch.mjs";
 import { disableElectronAsar } from "../sidecars/beautify_hub/raw_fs.mjs";
 disableElectronAsar();
@@ -22,7 +29,7 @@ const SERVER_INFO = {
 const DSH_MCP_TOOLS = [
   {
     name: "dsh_run",
-    description: "Dispatch a coding, codebase-exploration, analysis, or debugging subtask to the user's active External Subagent backend (DeepSeek Harness CLI, Official OpenAI Codex CLI, or OpenAI-compatible API). Only works when the user turned ON the External Subagent switch in AGY Beautify. Supports optional model/provider/role selection (bounded by routing policy & whitelist) and session_id resume for high KV cache hit. For N independent subtasks in ONE call, use dsh_fanout instead of multiple synchronous dsh_run calls.",
+    description: "Dispatch a coding, codebase-exploration, analysis, or debugging subtask to the user's active External Subagent backend (DeepSeek Harness CLI via ACP persistent session or headless fallback, Official OpenAI Codex CLI, or OpenAI-compatible API). Only works when the user turned ON the External Subagent switch in AGY Beautify. Supports optional model/provider/role selection (bounded by routing policy & whitelist) and session_id resume for high KV cache hit. For N independent subtasks in ONE call, use dsh_fanout instead of multiple synchronous dsh_run calls. For background work (async: true, or wait_ms exhausted), the call arms zero-polling native wakeup: when the result reports wakeArmed: true, STOP polling and end your turn; Antigravity wakes you via <SYSTEM_MESSAGE>, then collect with dsh_wait({ batch_id }) or dsh_status({ job_id, wait_seconds: 60 }).",
     inputSchema: {
       type: "object",
       properties: {
@@ -95,6 +102,22 @@ const DSH_MCP_TOOLS = [
           type: "string",
           description: "Optional Antigravity conversationId to bind this subagent run to the active chat drawer."
         },
+        wait_ms: {
+          type: "number",
+          description: "Optional bounded synchronous wait budget in milliseconds (0-140000). 0 returns immediately; the host serializes sync MCP calls, so prefer async/wakeup for parallel work."
+        },
+        batch_id: {
+          type: "string",
+          description: "Optional batch ID to group this worker with others for a single coalesced wakeup."
+        },
+        notify_on_complete: {
+          type: "boolean",
+          description: "Arm native reactive wakeup when the worker finishes in the background (default true). When wakeArmed: true is returned, stop polling and end your turn; Antigravity wakes you via <SYSTEM_MESSAGE>."
+        },
+        wait_only: {
+          type: "boolean",
+          description: "When true, do not start a new task; just await a running job (pass job_id or session_id) and return its result."
+        },
         async: {
           type: "boolean",
           description: "If true, start in background and return job_id immediately (poll with dsh_status). Default false waits for completion and returns the compact summary."
@@ -105,7 +128,7 @@ const DSH_MCP_TOOLS = [
   },
   {
     name: "dsh_fanout",
-    description: 'Fan out N independent subtasks to the External Subagent backend (DeepSeek Harness CLI, Codex CLI, or OpenAI-compatible API) in ONE call. Use this instead of multiple synchronous dsh_run calls when work splits across files, modules, bugs, or review angles: Antigravity serializes synchronous MCP calls to the same server, while dsh_fanout launches workers concurrently inside the sidecar. Returns batch_id and member job_ids immediately; up to maxConcurrent workers run at once (panel setting, 1-16; extra tasks queue automatically). Collect results with dsh_wait({ batch_id, until: "all"|"any", wait_seconds: 60 }).',
+    description: "Fan out N independent subtasks to the External Subagent backend (DeepSeek Harness CLI, Codex CLI, or OpenAI-compatible API) in ONE call. Use this instead of multiple synchronous dsh_run calls when work splits across files, modules, bugs, or review angles: Antigravity serializes synchronous MCP calls to the same server, while dsh_fanout launches workers concurrently inside the sidecar. Returns batch_id and member job_ids immediately; up to maxConcurrent workers run at once (panel setting, 1-16; extra tasks queue automatically). With wait_seconds 0 (default) it arms one coalesced native wakeup for the whole batch; when the result reports wakeArmed: true, STOP polling and end your turn, then after the <SYSTEM_MESSAGE> wakeup collect with ONE dsh_wait({ batch_id, until, wait_seconds: 60 }).",
     inputSchema: {
       type: "object",
       properties: {
@@ -144,17 +167,18 @@ const DSH_MCP_TOOLS = [
         reasoning_effort: { type: "string" },
         max_concurrent: { type: "number", description: "Optional concurrency for this batch (1..panel maxConcurrent). Defaults to panel maxConcurrent." },
         until: { type: "string", enum: ["all", "any"], description: 'Batch completion condition used when wait_seconds > 0. Default "all".' },
-        wait_seconds: { type: "number", description: "Optional bounded wait (0-120, default 0 = return immediately with batch_id and queued/running members)." },
+        wait_seconds: { type: "number", description: "Optional bounded wait (0-120, default 0 = return immediately with batch_id and queued/running members). For parallel fan-out use 0 so the call returns fast and arms native wakeup; then stop polling and end your turn when wakeArmed: true." },
         include_results: { type: "boolean", description: "Include trimmed finalText results for completed members when waiting." },
         max_output_chars: { type: "number", description: "Per-member result character cap (default 2500)." },
-        conversation_id: { type: "string" }
+        conversation_id: { type: "string" },
+        notify_on_complete: { type: "boolean", description: "Arm native reactive wakeup for this batch (default true). Set false to opt out (e.g. when you will synchronously wait in the same call)." }
       },
       required: ["tasks"]
     }
   },
   {
     name: "dsh_wait",
-    description: 'Await or inspect a batch of External Subagent jobs (created by dsh_fanout or multiple async dsh_run calls). Pass batch_id or job_ids, until: "all" (default) or "any", and wait_seconds (0-60, default 0 = immediate inspect). Returns per-member status and trimmed results for terminal members.',
+    description: 'Await or inspect a batch of External Subagent jobs (created by dsh_fanout or multiple async dsh_run calls). Pass batch_id or job_ids, until: "all" (default) or "any", and wait_seconds (0-60, default 0 = immediate inspect + arm native wakeup). When members are still pending and notify_on_complete is true, returns wakeArmed: true \u2192 STOP polling and end your turn; after the <SYSTEM_MESSAGE> wakeup call dsh_wait again to collect. Returns per-member status and trimmed results for terminal members.',
     inputSchema: {
       type: "object",
       properties: {
@@ -164,7 +188,8 @@ const DSH_MCP_TOOLS = [
         wait_seconds: { type: "number", description: "Seconds to wait (0-60; default 0 = inspect immediately)." },
         include_results: { type: "boolean", description: "Include trimmed finalText for completed members (default true)." },
         max_output_chars: { type: "number", description: "Per-member result character cap (default 2500)." },
-        conversation_id: { type: "string" }
+        conversation_id: { type: "string" },
+        notify_on_complete: { type: "boolean", description: "Arm native reactive wakeup when members are still pending (default true). With wait_seconds 0 this returns immediately with wakeArmed: true; then stop polling and end your turn." }
       }
     }
   },
@@ -222,6 +247,37 @@ const DSH_MCP_TOOLS = [
         }
       }
     }
+  },
+  {
+    name: "dsh_ask",
+    description: "Fast single-turn question, architecture check, or second-opinion request on the External Subagent backend (default read-only permission, fresh session, bounded sync wait up to 140s). Use for quick answers only; for substantive coding/exploration tasks use dsh_run or dsh_fanout.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: { type: "string", description: "Question or prompt for the subagent." },
+        cwd: { type: "string", description: "Optional working directory." },
+        role: { type: "string", description: "Optional short role label." },
+        model_key: { type: "string" },
+        provider: { type: "string" },
+        model: { type: "string" },
+        reasoning_effort: { type: "string", enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
+        timeout_seconds: { type: "number", description: "Sync wait budget in seconds (5-140, default 120)." },
+        max_output_chars: { type: "number" },
+        conversation_id: { type: "string" }
+      },
+      required: ["prompt"]
+    }
+  },
+  {
+    name: "dsh_list_workers",
+    description: "List active and recent External Subagent workers (jobs/batches) for this conversation, plus the native wakeup capability (wakeupCapability) and DSH transport mode.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        conversation_id: { type: "string" },
+        limit: { type: "number", description: "Max recent workers to return (1-50, default 15)." }
+      }
+    }
   }
 ];
 let fallbackManager = null;
@@ -265,9 +321,102 @@ async function callViaBridgeOrLocal(endpoint, payload, { configDir = getExtSubag
     return { ok: true, jobs: mgr.listJobs({ conversationId: payload.conversationId || "", limit: 15 }) };
   }
   if (endpoint === "/bridge/stop") return payload.batchId ? mgr.stopBatch(payload.batchId) : mgr.stopJob(payload.jobId || "");
+  if (endpoint === "/bridge/wake") return await handleSidecarExternalWake({ dataDir: configDir, batchId: payload.batchId, generation: Number(payload.generation), wakeToken: payload.wakeToken, env: process.env });
+  if (endpoint === "/bridge/wake/arm") return await mgr.armBatchWakeup(payload);
   return { ok: false, error: `Unknown endpoint ${endpoint}` };
 }
-function formatCompactJobForLlm(job, configDir = "") {
+const MCP_PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+function computeWakeupCapability(configDir = getExtSubagentDir()) {
+  const state = readExtSubagentState(getExtSubagentStatePath(configDir));
+  const enabled = state.wakeupEnabled !== false;
+  const agentApiAvailable = isAgentApiWakeAvailable(process.env);
+  let bridgeReady = false;
+  try {
+    bridgeReady = Boolean(readBridgeConnection(configDir));
+  } catch {
+  }
+  let preToolHookConfigured = false;
+  try {
+    preToolHookConfigured = isPreToolHookConfigured(MCP_PLUGIN_ROOT);
+  } catch {
+  }
+  const via = agentApiAvailable ? "local-agentapi" : bridgeReady ? "bridge" : "none";
+  return {
+    enabled,
+    nativePushAvailable: enabled && (agentApiAvailable || bridgeReady),
+    via,
+    bridgeReady,
+    agentApiAvailable,
+    preToolHookConfigured
+  };
+}
+function mapWorkerForLlm(j) {
+  return {
+    job_id: j.jobId,
+    session_id: j.sessionId || "",
+    status: j.status,
+    role: j.role || "",
+    model: `${j.provider ? j.provider + "::" : ""}${j.model || ""}`,
+    reasoning_effort: j.reasoningEffort || "",
+    permission: j.permissionMode || "",
+    started_at: j.startedAt || 0,
+    duration_s: Number(((j.durationMs || 0) / 1e3).toFixed(1)),
+    task_preview: String(j.taskPreview || "").slice(0, 120)
+  };
+}
+function resolveWakeOwnerForCall({ configDir, toolName, args = {}, convId = "", extra = {} }) {
+  try {
+    const members = Array.isArray(args.members) ? args.members.map((m) => m && typeof m === "object" ? m.job_id || m.jobId || m.sessionId || "" : m) : [];
+    return resolveVerifiedWakeOwner({
+      dataDir: configDir,
+      toolName,
+      prompt: String(args.task || args.prompt || args.question || ""),
+      cwd: String(args.cwd || ""),
+      role: String(args.role || extra.role || ""),
+      sessionId: String(args.session_id || extra.sessionId || ""),
+      memberSessionIds: Array.isArray(args.job_ids) ? args.job_ids : members.length ? members : extra.jobIds || [],
+      batchId: String(args.batch_id || extra.batchId || ""),
+      explicitId: convId,
+      env: process.env
+    });
+  } catch {
+    return { verified: false, conversationId: "", source: "", reason: "claim-error" };
+  }
+}
+async function armWakeupForPending({ configDir, convId, toolName, args = {}, batchId = "", jobIds = [], until = "all", role = "", notifyOnComplete = true, extra = {} } = {}) {
+  if (notifyOnComplete === false) {
+    return { ok: true, wakeArmed: false, wakeMode: "fallback", wakeFallbackReason: "notify_disabled", batch_id: batchId };
+  }
+  const ids = (Array.isArray(jobIds) ? jobIds : []).map((x) => String(x || "").trim()).filter(Boolean);
+  if (!ids.length) return { ok: false, wakeArmed: false, wakeFallbackReason: "no_members" };
+  const owner = resolveWakeOwnerForCall({ configDir, toolName, args, convId, extra: { ...extra, batchId, jobIds: ids, role } });
+  const ownerConvId = owner.verified ? owner.conversationId : String(convId || "").trim();
+  const res = await callViaBridgeOrLocal("/bridge/wake/arm", {
+    batchId,
+    jobIds: ids,
+    until: until === "any" ? "any" : "all",
+    conversationId: ownerConvId,
+    ownerVerified: Boolean(owner.verified),
+    notifyOnComplete: true,
+    role
+  }, { configDir, timeoutMs: 15e3 });
+  if (!res?.ok) {
+    return { ok: false, wakeArmed: false, wakeMode: "fallback", wakeFallbackReason: res?.error || "arm_failed", batch_id: res?.batch_id || batchId };
+  }
+  const wakeArmed = Boolean(res.wakeArmed);
+  let reason = res.wakeFallbackReason || "";
+  if (!wakeArmed && !reason) reason = owner.verified ? "wakeup_unavailable" : "owner_unverified";
+  return { ok: true, ...res, wakeArmed, wakeMode: wakeArmed ? "push" : "fallback", wakeFallbackReason: reason, ownerSource: owner.source || "" };
+}
+function appendWakeupLines(lines, { wake, jobIds = [], batchId = "" } = {}) {
+  if (!wake) return;
+  if (wake.wakeArmed) {
+    lines.push(`- wakeup: wakeArmed=true (wakeMode=push) batch_id=${wake.batch_id || batchId || "-"} \u2014 STOP polling and end your turn now; Antigravity will wake you via <SYSTEM_MESSAGE> when the worker(s) finish. Then collect with dsh_wait({ "batch_id": ${JSON.stringify(wake.batch_id || batchId || "")}, "include_results": true }) (or dsh_status({ "job_id": ${JSON.stringify(jobIds[0] || "")}, "wait_seconds": 60 })). Do NOT re-dispatch.`);
+  } else {
+    lines.push(`- wakeup: wakeArmed=false (wakeMode=fallback, reason=${wake.wakeFallbackReason || "unknown"}) \u2014 native push wakeup is unavailable; do NOT tight-poll. Use a bounded dsh_wait({ "batch_id": ${JSON.stringify(wake.batch_id || batchId || "")}, "wait_seconds": 60 }), or dsh_status({ "job_id": ${JSON.stringify(jobIds[0] || "")}, "wait_seconds": 60 }), or schedule a single timer, then collect. Do NOT re-dispatch.`);
+  }
+}
+function formatCompactJobForLlm(job, configDir = "", { wake = null } = {}) {
   if (!job) return "No job data.";
   const usage = job.usage || {};
   const promptTok = computePromptTokens(usage);
@@ -309,7 +458,13 @@ function formatCompactJobForLlm(job, configDir = "") {
     lines.push(`- recovery_hint: Warm cached session preserved! Do NOT redo all file reading in the main model \u2014 call dsh_run(session_id="${job.sessionId}", task="STOP calling tools; synthesize the complete final answer directly from the files you already read.") to finish in ~15s.`);
   }
   if (job.status === "running") {
-    lines.push(`- next_action: Job is still running in background (safe early return before host 180s MCP timeout). Do NOT re-dispatch dsh_run; call dsh_status(job_id="${job.jobId}", wait_seconds=60) to collect the final result.`);
+    if (wake?.wakeArmed) {
+      lines.push(`- wakeup: wakeArmed=true (wakeMode=push) batch_id=${wake.batch_id || "-"} \u2014 STOP polling and end your turn now; Antigravity will wake you via <SYSTEM_MESSAGE> when finished, then collect with dsh_wait({ "batch_id": ${JSON.stringify(wake.batch_id || "")}, "include_results": true }) or dsh_status({ "job_id": ${JSON.stringify(job.jobId)}, "wait_seconds": 60 }). Do NOT re-dispatch dsh_run.`);
+    } else if (wake) {
+      lines.push(`- wakeup: wakeArmed=false (wakeMode=fallback, reason=${wake.wakeFallbackReason || "unknown"}) \u2014 native push wakeup unavailable; do NOT tight-poll. Use a bounded dsh_status({ "job_id": ${JSON.stringify(job.jobId)}, "wait_seconds": 60 }) or a single schedule timer, then collect. Do NOT re-dispatch dsh_run.`);
+    } else {
+      lines.push(`- next_action: Job is still running in background (safe early return before host 180s MCP timeout). Do NOT re-dispatch dsh_run; call dsh_status(job_id="${job.jobId}", wait_seconds=60) to collect the final result.`);
+    }
     const recent = (job.events || []).slice(-6).map((e) => `  \u2022 [${e.kind}] ${e.title}${e.detail ? ": " + e.detail.slice(0, 120) : ""}`);
     if (recent.length) lines.push("- recent_progress:", ...recent);
   } else if (body) {
@@ -317,7 +472,7 @@ function formatCompactJobForLlm(job, configDir = "") {
   }
   return lines.join("\n");
 }
-function formatFanoutForLlm(res) {
+function formatFanoutForLlm(res, { wake = null } = {}) {
   if (!res?.ok) return `[DSH Fanout failed] ${res?.error || "Unknown error"}`;
   const lines = [
     `[DSH Fanout \xB7 ${res.batch_id}]`,
@@ -329,13 +484,17 @@ function formatFanoutForLlm(res) {
     lines.push(`  - #${m.index + 1} job_id=${m.job_id} status=${m.status} role=${m.role || "-"}${m.session_id ? ` session_id=${m.session_id}` : ""}${m.error ? ` error=${m.error}` : ""} task=${JSON.stringify(String(m.task_preview || "").slice(0, 80))}`);
   }
   if (res.wait) {
-    lines.push("", formatWaitForLlm(res.wait));
+    lines.push("", formatWaitForLlm(res.wait, { wake }));
+  } else if (wake?.wakeArmed) {
+    lines.push("", `- next_action: wakeArmed=true (wakeMode=push) batch_id=${res.batch_id} \u2014 STOP polling and end your turn now; Antigravity will wake you via <SYSTEM_MESSAGE>, then collect with dsh_wait({ "batch_id": ${JSON.stringify(res.batch_id)}, "until": ${JSON.stringify(res.until || "all")}, "include_results": true }). Do NOT re-dispatch the same tasks.`);
+  } else if (wake) {
+    lines.push("", `- next_action: wakeArmed=false (wakeMode=fallback, reason=${wake.wakeFallbackReason || "unknown"}) \u2014 do NOT tight-poll; use dsh_wait({ "batch_id": ${JSON.stringify(res.batch_id)}, "wait_seconds": 60 }) or a single schedule timer, then collect. Do NOT re-dispatch the same tasks.`);
   } else {
     lines.push("", `- next_action: call dsh_wait({ "batch_id": ${JSON.stringify(res.batch_id)}, "until": ${JSON.stringify(res.until || "all")}, "wait_seconds": 60 }) to collect results. Do NOT re-dispatch the same tasks.`);
   }
   return lines.join("\n");
 }
-function formatWaitForLlm(res) {
+function formatWaitForLlm(res, { wake = null } = {}) {
   if (!res) return "No batch data.";
   if (res.ok === false) return `[DSH Batch error] ${res.error || res.code || "Unknown error"}`;
   const elapsed = (Number(res.elapsed_ms || 0) / 1e3).toFixed(1);
@@ -344,7 +503,13 @@ function formatWaitForLlm(res) {
     `- total: ${res.total} | done: ${res.done} | pending: ${res.pending} | failed: ${res.failed}${res.timed_out ? " | timed_out: true" : ""}`
   ];
   if (!res.reached && Number(res.pending) > 0) {
-    lines.push(`- next_action: call dsh_wait({ "batch_id": ${JSON.stringify(res.batch_id || "")}, "until": ${JSON.stringify(res.until || "all")}, "wait_seconds": 60 }) to keep waiting. Do NOT re-dispatch.`);
+    if (wake?.wakeArmed) {
+      lines.push(`- wakeup: wakeArmed=true (wakeMode=push) batch_id=${wake.batch_id || res.batch_id || "-"} \u2014 STOP polling and end your turn now; Antigravity will wake you via <SYSTEM_MESSAGE>, then call dsh_wait({ "batch_id": ${JSON.stringify(wake.batch_id || res.batch_id || "")}, "until": ${JSON.stringify(res.until || "all")}, "include_results": true }) to collect. Do NOT re-dispatch.`);
+    } else if (wake) {
+      lines.push(`- wakeup: wakeArmed=false (wakeMode=fallback, reason=${wake.wakeFallbackReason || "unknown"}) \u2014 do NOT tight-poll; use a bounded dsh_wait(..., wait_seconds: 60) or a single schedule timer, then collect. Do NOT re-dispatch.`);
+    } else {
+      lines.push(`- next_action: call dsh_wait({ "batch_id": ${JSON.stringify(res.batch_id || "")}, "until": ${JSON.stringify(res.until || "all")}, "wait_seconds": 60 }) to keep waiting. Do NOT re-dispatch.`);
+    }
   }
   let totalChars = lines.join("\n").length;
   const maxTotal = 52e3;
@@ -415,7 +580,11 @@ async function executeDshMcpTool(name, args = {}, { configDir = getExtSubagentDi
       desktopFreeModelCount: snap.detected?.desktopFreeModelCount || 0,
       runningCount: snap.runningCount || 0,
       batches: snap.batches || [],
-      lastSessionId: snap.lastSessionId || ""
+      lastSessionId: snap.lastSessionId || "",
+      dshTransport: snap.dshTransport || "auto",
+      wakeupCapability: computeWakeupCapability(configDir),
+      activeWorkers: (snap.recentJobs || []).filter((j) => j.status === "running").map(mapWorkerForLlm),
+      recentWorkers: (snap.recentJobs || []).filter((j) => j.status !== "running").slice(0, 10).map(mapWorkerForLlm)
     };
     return { content: [{ type: "text", text: JSON.stringify(summary, null, 2) }], isError: false };
   }
@@ -429,7 +598,25 @@ async function executeDshMcpTool(name, args = {}, { configDir = getExtSubagentDi
         isError: true
       };
     }
+    if (a.wait_only) {
+      const waitSeconds = Math.max(0, Math.min(60, Number(a.wait_seconds) || Math.round(Number(a.wait_ms) / 1e3) || 60));
+      let jobId = String(a.job_id || "").trim();
+      if (!jobId && a.session_id) {
+        const listRes = await callViaBridgeOrLocal("/bridge/status", { jobId: "", conversationId: convId, waitSeconds: 0 }, { configDir, timeoutMs: 15e3 });
+        const found = (Array.isArray(listRes?.jobs) ? listRes.jobs : []).find((j) => j.sessionId && j.sessionId === String(a.session_id).trim());
+        if (found) jobId = found.jobId;
+      }
+      if (!jobId) return { content: [{ type: "text", text: "dsh_run wait_only requires job_id or a known session_id" }], isError: true };
+      const res2 = await callViaBridgeOrLocal("/bridge/status", { jobId, conversationId: convId, waitSeconds }, { configDir, timeoutMs: (waitSeconds + 15) * 1e3 });
+      if (!res2?.ok || !res2.job) return { content: [{ type: "text", text: res2?.error || `\u672A\u627E\u5230\u4EFB\u52A1 ${jobId}` }], isError: true };
+      let wake2 = null;
+      if (res2.job.status === "running") {
+        wake2 = await armWakeupForPending({ configDir, convId, toolName: "dsh_run", args: a, batchId: a.batch_id || "", jobIds: [jobId], until: "all", notifyOnComplete: a.notify_on_complete !== false, role: res2.job.role || a.role || "", extra: { sessionId: a.session_id || "" } });
+      }
+      return { content: [{ type: "text", text: formatCompactJobForLlm(res2.job, configDir, { wake: wake2 }) }], isError: false };
+    }
     const timeoutMs = (Math.max(30, Number(state.timeoutSec) || 360) + 90) * 1e3;
+    const waitMs = a.wait_ms !== void 0 ? Math.max(0, Math.min(14e4, Number(a.wait_ms) || 0)) : 0;
     const res = await callViaBridgeOrLocal("/bridge/run", {
       task: a.task,
       cwd: a.cwd || "",
@@ -447,7 +634,8 @@ async function executeDshMcpTool(name, args = {}, { configDir = getExtSubagentDi
       outputFormat: a.output_format || "",
       maxOutputChars: Number(a.max_output_chars) || 0,
       conversationId: convId,
-      async: Boolean(a.async),
+      async: Boolean(a.async) || a.wait_ms !== void 0 && waitMs === 0,
+      syncWaitMs: waitMs,
       fromPanel: false
     }, { configDir, timeoutMs });
     if (!res?.ok && !res?.job) {
@@ -456,9 +644,26 @@ async function executeDshMcpTool(name, args = {}, { configDir = getExtSubagentDi
         isError: true
       };
     }
+    const jobStatus = res.job?.status || "";
+    let wake = null;
+    if (jobStatus === "running" || res.stillRunning) {
+      const jobId = res.job?.jobId || "";
+      wake = await armWakeupForPending({
+        configDir,
+        convId,
+        toolName: "dsh_run",
+        args: a,
+        batchId: a.batch_id || "",
+        jobIds: jobId ? [jobId] : [],
+        until: "all",
+        notifyOnComplete: a.notify_on_complete !== false,
+        role: a.role || res.job?.role || "",
+        extra: { sessionId: a.session_id || "" }
+      });
+    }
     return {
-      content: [{ type: "text", text: formatCompactJobForLlm(res.job, configDir) }],
-      isError: !res.ok && res.job?.status !== "running"
+      content: [{ type: "text", text: formatCompactJobForLlm(res.job, configDir, { wake }) }],
+      isError: !res.ok && jobStatus !== "running"
     };
   }
   if (name === "dsh_fanout") {
@@ -499,8 +704,25 @@ async function executeDshMcpTool(name, args = {}, { configDir = getExtSubagentDi
         isError: true
       };
     }
+    const members = Array.isArray(res.members) ? res.members : [];
+    const jobIds = members.map((m) => m.job_id).filter(Boolean);
+    const hasPending = members.some((m) => m.status === "running" || m.status === "queued") || Boolean(res.wait && !res.wait.reached && Number(res.wait.pending) > 0);
+    let wake = null;
+    if (hasPending) {
+      wake = await armWakeupForPending({
+        configDir,
+        convId,
+        toolName: "dsh_fanout",
+        args: a,
+        batchId: res.batch_id || "",
+        jobIds,
+        until: res.until || a.until || "all",
+        notifyOnComplete: a.notify_on_complete !== false,
+        role: a.role || ""
+      });
+    }
     return {
-      content: [{ type: "text", text: formatFanoutForLlm(res) }],
+      content: [{ type: "text", text: formatFanoutForLlm(res, { wake }) }],
       isError: false
     };
   }
@@ -518,7 +740,86 @@ async function executeDshMcpTool(name, args = {}, { configDir = getExtSubagentDi
     if (!res?.ok) {
       return { content: [{ type: "text", text: `Batch wait failed: ${res?.error || "Unknown error"}` }], isError: true };
     }
-    return { content: [{ type: "text", text: formatWaitForLlm(res) }], isError: false };
+    let wake = null;
+    if (!res.reached && Number(res.pending) > 0) {
+      const memberIds = (res.members || []).map((m) => m.job_id).filter(Boolean);
+      wake = await armWakeupForPending({
+        configDir,
+        convId,
+        toolName: "dsh_wait",
+        args: a,
+        batchId: res.batch_id || a.batch_id || "",
+        jobIds: memberIds.length ? memberIds : Array.isArray(a.job_ids) ? a.job_ids : [],
+        until: res.until || a.until || "all",
+        notifyOnComplete: a.notify_on_complete !== false
+      });
+    }
+    return { content: [{ type: "text", text: formatWaitForLlm(res, { wake }) }], isError: false };
+  }
+  if (name === "dsh_ask") {
+    if (!isExtSubagentEffective(state, convId)) {
+      return {
+        content: [{ type: "text", text: "External Subagent (Codex CLI / DeepSeek Harness / OpenAI API) is currently DISABLED in the AGY Beautify control panel for this conversation. Do NOT retry dsh_ask; use native tools instead." }],
+        isError: true
+      };
+    }
+    const question = String(a.prompt || a.question || "").trim();
+    if (!question) return { content: [{ type: "text", text: "dsh_ask requires a non-empty prompt." }], isError: true };
+    const waitSec = Math.max(5, Math.min(140, Number(a.timeout_seconds) || 120));
+    const timeoutMs = (waitSec + 20) * 1e3;
+    const res = await callViaBridgeOrLocal("/bridge/run", {
+      task: question,
+      cwd: a.cwd || "",
+      role: a.role || "\u5FEB\u95EE\u5FEB\u7B54",
+      roleId: "",
+      modelKey: a.model_key || "",
+      provider: a.provider || "",
+      model: a.model || "",
+      permissionMode: "read-only",
+      reasoningEffort: a.reasoning_effort || "",
+      sessionId: "",
+      newSession: true,
+      contextFiles: [],
+      outputFormat: "concise",
+      maxOutputChars: Number(a.max_output_chars) || 2e3,
+      conversationId: convId,
+      async: false,
+      syncWaitMs: waitSec * 1e3,
+      timeoutSec: Math.max(60, waitSec + 30),
+      fromPanel: false
+    }, { configDir, timeoutMs });
+    if (!res?.ok && !res?.job) {
+      return { content: [{ type: "text", text: `dsh_ask failed: ${res?.error || "Unknown error"}` }], isError: true };
+    }
+    const jobStatus = res.job?.status || "";
+    let wake = null;
+    if (jobStatus === "running" || res.stillRunning) {
+      const jobId = res.job?.jobId || "";
+      wake = await armWakeupForPending({ configDir, convId, toolName: "dsh_ask", args: a, jobIds: jobId ? [jobId] : [], until: "all", notifyOnComplete: a.notify_on_complete !== false, role: a.role || "\u5FEB\u95EE\u5FEB\u7B54" });
+    }
+    return { content: [{ type: "text", text: formatCompactJobForLlm(res.job, configDir, { wake }) }], isError: !res.ok && jobStatus !== "running" };
+  }
+  if (name === "dsh_list_workers") {
+    const res = await callViaBridgeOrLocal("/bridge/info", { conversationId: convId }, { configDir, timeoutMs: 1e4 });
+    const snap = res?.snapshot;
+    if (!snap) {
+      return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: res?.error || "Unable to read status" }) }], isError: true };
+    }
+    const limit = Math.max(1, Math.min(50, Number(a.limit) || 15));
+    const recent = Array.isArray(snap.recentJobs) ? snap.recentJobs : [];
+    const payload = {
+      ok: true,
+      enabledForConversation: snap.effective,
+      backend: snap.effectiveBackend || snap.backend || "deepseek-harness",
+      dshTransport: snap.dshTransport || "auto",
+      defaultModelKey: snap.dshModelKey,
+      permissionCeiling: snap.permissionMode,
+      wakeupCapability: computeWakeupCapability(configDir),
+      activeWorkers: recent.filter((j) => j.status === "running").map(mapWorkerForLlm),
+      recentWorkers: recent.filter((j) => j.status !== "running").slice(0, limit).map(mapWorkerForLlm),
+      batches: snap.batches || []
+    };
+    return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], isError: false };
   }
   if (name === "dsh_status") {
     const waitSeconds = Math.max(0, Math.min(60, Number(a.wait_seconds) || 0));

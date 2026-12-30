@@ -13,14 +13,16 @@
     "build:ui": "node scripts/build-ui.mjs",
     "build:inject": "node scripts/build-inject.mjs",
     "check": "tsc --noEmit",
-    "test": "node --test sidecars/beautify_hub/beautify.test.mjs",
+    "test": "node --test sidecars/beautify_hub/beautify.test.mjs sidecars/beautify_hub/dsh_acp.test.mjs sidecars/beautify_hub/ext_wakeup.test.mjs sidecars/beautify_hub/ext_dispatch.test.mjs hooks/ext_subagent_router.test.mjs",
     "verify": "npm run build && npm run check && npm test"
   },
   "devDependencies": {
+    "@agentclientprotocol/sdk": "^1.4.0",
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "esbuild": "^0.28.2",
+    "js-yaml": "^4.1.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^7.1.2"

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const srcRoot = resolve(root, 'src');
-const { transform } = await import('esbuild');
+const { transform, build: esbuildBuild } = await import('esbuild');
 
 function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {
@@ -28,7 +28,7 @@ const files = existsSync(srcRoot) ? walk(srcRoot) : [];
 const tsFiles = files.filter(f => /\.ts$/.test(f) && !/\.d\.ts$/.test(f));
 const nodeFiles = tsFiles.filter(f => {
   const rel = relative(srcRoot, f).split('\\').join('/');
-  return !rel.startsWith('ui/') && !rel.startsWith('inject/');
+  return !rel.startsWith('ui/') && !rel.startsWith('inject/') && !rel.startsWith('sidecars/beautify_hub/dsh_acp/');
 });
 let built = 0;
 for (const file of nodeFiles) {
@@ -44,3 +44,23 @@ for (const file of nodeFiles) {
   console.log('built ' + rel + ' -> ' + relative(root, outFile).split('\\').join('/'));
 }
 console.log('built ' + built + ' node module(s)');
+
+// Bundle the DSH ACP transport as a single runtime file: its transitive
+// dependencies (@agentclientprotocol/sdk, js-yaml) are devDependencies, so
+// they must be inlined rather than imported from node_modules at runtime.
+const acpEntry = resolve(srcRoot, 'sidecars/beautify_hub/dsh_acp/index.ts');
+if (existsSync(acpEntry)) {
+  const acpOut = resolve(root, 'sidecars/beautify_hub/dsh_acp.mjs');
+  await esbuildBuild({
+    entryPoints: [acpEntry],
+    outfile: acpOut,
+    bundle: true,
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    sourcemap: false,
+    logLevel: 'warning',
+    banner: { js: "import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);" },
+  });
+  console.log('bundled sidecars/beautify_hub/dsh_acp/index.ts -> sidecars/beautify_hub/dsh_acp.mjs');
+}

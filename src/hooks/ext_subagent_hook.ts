@@ -1,6 +1,8 @@
 // @ts-nocheck
 // 1:1 migration from hooks/ext_subagent_hook.mjs; remove incrementally
 import { createHash } from 'node:crypto';
+import { dirname } from 'node:path';
+import { recordOwnerClaim } from '../sidecars/beautify_hub/ext_wakeup.mjs';
 import {
   buildUnifiedModelCatalog,
   claimDraftOverrideForConversation,
@@ -81,7 +83,7 @@ export function buildEnabledSystemInstruction({
   // Sidecar automatically elevates write-mode calls to danger-full-access when the user unlocked it in the panel.
   const permArg = isReadOnly ? 'read-only' : 'workspace-write';
 
-  const parallelNote = `BATCH FAN-OUT (panel cap=${maxConcurrent}, configurable 1-16): For N independent subtasks (multi-file audit, multi-module fix, parallel research, or coder + tester against one API contract), call ONE \`dsh_fanout\` with a \`tasks\` array instead of dispatching several synchronous \`dsh_run\` calls — Antigravity serializes synchronous MCP calls to the same server, while \`dsh_fanout\` launches all workers concurrently inside Sidecar and returns a \`batch_id\` + member \`job_id\`s immediately. Up to ${maxConcurrent} workers run at once; extra tasks queue automatically. Collect with ONE \`dsh_wait({ batch_id: "<id>", until: "all", wait_seconds: 60 })\` (or \`until: "any"\`); use \`dsh_status({ batch_id })\` / \`dsh_stop({ batch_id })\` to inspect or abort the whole batch. For a single task keep \`dsh_run\`; when launching 2+ standalone \`dsh_run\` jobs in the same turn, ALWAYS set \`"async": true\` on each and collect with \`dsh_wait({ job_ids: [...] })\` or \`dsh_status(job_id, wait_seconds=60)\`.`;
+  const parallelNote = `BATCH FAN-OUT + ZERO-POLLING NATIVE WAKEUP (panel cap=${maxConcurrent}, configurable 1-16): For N independent subtasks (multi-file audit, multi-module fix, parallel research, or coder + tester against one API contract), call ONE \`dsh_fanout\` with a \`tasks\` array and \`"wait_seconds": 0\` (or omit it) — Antigravity serializes synchronous MCP calls to the same server, while \`dsh_fanout\` launches all workers concurrently inside Sidecar, returns a \`batch_id\` + member \`job_id\`s immediately, and arms ONE coalesced native wakeup for the whole batch. When the result says \`wakeArmed: true\`, STOP polling and END YOUR TURN NOW; Antigravity will automatically wake this conversation via <SYSTEM_MESSAGE> when ready (until "all" or "any"), then call ONE \`dsh_wait({ batch_id: "<id>", include_results: true })\`. If it says \`wakeArmed: false\`, do NOT tight-poll: use a single bounded \`dsh_wait({ batch_id, wait_seconds: 60 })\` or a schedule timer. For a single task keep \`dsh_run\` (set \`"async": true\` or a small \`wait_ms\` for background work; it also arms wakeup and returns wakeArmed). Use \`dsh_status({ batch_id })\` / \`dsh_stop({ batch_id })\` to inspect or abort, \`dsh_list_workers\` for an overview, and \`dsh_ask({ prompt })\` for quick read-only single-turn questions.`;
   const backendName = BACKEND_DISPLAY_NAMES[backend] || BACKEND_DISPLAY_NAMES['deepseek-harness'];
   return [
     '[AGY Beautify · External Subagent ON]',
@@ -96,6 +98,8 @@ export function buildEnabledSystemInstruction({
     `  • Batch fan-out (preferred for 2+ independent tasks): call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_fanout", Arguments={"tasks":[{"task":"<brief 1>","role":"research"},{"task":"<brief 2>","role":"coder"}], "cwd":"<workdir>", "permission_mode":"${permArg}"${convArg}}) — returns batch_id + job_ids immediately; do NOT call dsh_run in a loop.`,
     `  • Collect batch: call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_wait", Arguments={"batch_id":"<batch_id>", "until":"all", "wait_seconds":60})`,
     `  • Collect async/running job: call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_status", Arguments={"job_id":"<job_id>", "wait_seconds":60})`,
+    `  • Zero-polling native wakeup: background dsh_run / dsh_fanout / dsh_wait results include wakeArmed. When it is true (native push armed), STOP polling and END YOUR TURN NOW; Antigravity will wake this conversation via <SYSTEM_MESSAGE> (metadata: batchId, ready ids, statuses). After waking, call dsh_wait({ batch_id, include_results: true }) or dsh_status({ job_id, wait_seconds: 60 }) to collect. When wakeArmed is false, fall back to one bounded dsh_wait/dsh_status or a single schedule timer; never tight-poll.`,
+    `  • Quick ask & worker overview: dsh_ask({ prompt:"<question>" }) for fast read-only single-turn Q&A; dsh_list_workers({}) for active/recent workers, batches and wakeup capability.`,
     `- NO DOUBLE-READING + VERIFY EVERY CLAIM RULE (TOKEN SAVINGS + PRECISION): Ask \`dsh_run\` for a compact self-verifying summary (<=3,500 chars for research/audit with exact \`file:Lstart-Lend\` + 1-2 line verbatim quotes + preceding guard check; <=2,500 chars for disk-written coding — NEVER paste full source code back!). Once \`dsh_run\` returns, NEVER full-read those same files again in the main model! Instead, BEFORE writing your final answer: (a) for research/audit/debugging, run ONE parallel turn of small \`read_file\` spot-checks covering EVERY high-severity risk/bug/claim you report (45-60 lines each, starting >=20 lines BEFORE the cited line so you verify no earlier \`if/continue/return\` or platform guard invalidates it); (b) for disk-written coding/testing, verify with a quick test run if DSH has not already shown passing test output.`,
     `- Scope, Parallelism & Timeout Discipline: ${parallelNote} ALWAYS scope \`task\` strictly to exact target files — NEVER tell dsh to "explore sibling/UI/test files as needed". If a call ever returns \`timeout\` with a \`session_id\`, immediately recover via one short \`dsh_run(session_id="...", task="STOP calling tools; synthesize final answer directly from already-read files.")\` instead of redoing work in the main model.`,
     `- Cache & Hybrid Playbook: ${cacheNote} For up-to-date external facts, run concise \`search_web\` yourself then dispatch synthesis to \`dsh_run\`. NEVER retry tight loops on 401/429.`,
@@ -111,23 +115,33 @@ export function buildDisabledSystemInstruction() {
   ].join('\n');
 }
 
+function extractHookArgs(toolCall) {
+  let args = toolCall?.arguments ?? toolCall?.args ?? toolCall?.input ?? null;
+  if (typeof args === 'string') {
+    try { args = JSON.parse(args); } catch { args = null; }
+  }
+  return args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+}
+
 function resolveHookTargetTool(toolCall) {
   const rawName = String(toolCall?.name || '').trim();
-  if (/dsh_(run|fanout|wait|stop|status|info)/i.test(rawName)) {
-    return { toolName: rawName, isDsh: true };
+  if (/dsh_(run|fanout|wait|stop|status|info|ask|list_workers)/i.test(rawName)) {
+    return { toolName: rawName, isDsh: true, args: extractHookArgs(toolCall) };
   }
   if (/^call_mcp_tool$/i.test(rawName)) {
-    let args = toolCall?.arguments ?? toolCall?.args ?? toolCall?.input ?? null;
-    if (typeof args === 'string') {
-      try { args = JSON.parse(args); } catch { args = null; }
-    }
-    const srv = String(args?.ServerName || args?.serverName || args?.server_name || '').trim();
-    const tn = String(args?.ToolName || args?.toolName || args?.tool_name || '').trim();
-    if (/dsh-subagent/i.test(srv) || /^dsh_(run|fanout|wait|stop|status|info)$/i.test(tn)) {
-      return { toolName: tn || rawName, isDsh: true };
+    const args = extractHookArgs(toolCall);
+    const srv = String(args.ServerName || args.serverName || args.server_name || '').trim();
+    const tn = String(args.ToolName || args.toolName || args.tool_name || '').trim();
+    if (/dsh-subagent/i.test(srv) || /^dsh_(run|fanout|wait|stop|status|info|ask|list_workers)$/i.test(tn)) {
+      const nestedRaw = args.Arguments ?? args.arguments ?? args.args ?? args.input ?? null;
+      let nested = nestedRaw;
+      if (typeof nested === 'string') {
+        try { nested = JSON.parse(nested); } catch { nested = null; }
+      }
+      return { toolName: tn || rawName, isDsh: true, args: nested && typeof nested === 'object' && !Array.isArray(nested) ? nested : {} };
     }
   }
-  return { toolName: rawName, isDsh: false };
+  return { toolName: rawName, isDsh: false, args: {} };
 }
 
 export function processExtSubagentHook(payload, { statePath = getExtSubagentStatePath(), dshHome = undefined, dedupPath = `${statePath}.smart-matrix.json` } = {}) {
@@ -146,10 +160,31 @@ export function processExtSubagentHook(payload, { statePath = getExtSubagentStat
     if (!resolved.isDsh) {
       return { decision: 'allow' };
     }
+    try {
+      const claimConvId = String(convId || process.env.ANTIGRAVITY_CONVERSATION_ID || '').trim();
+      if (claimConvId) {
+        const ca = resolved.args || {};
+        const members = Array.isArray(ca.members)
+          ? ca.members.map(m => (m && typeof m === 'object' ? (m.job_id || m.jobId || m.sessionId || '') : m)).filter(Boolean)
+          : [];
+        recordOwnerClaim({
+          dataDir: dirname(statePath),
+          conversationId: claimConvId,
+          toolCallId: input.toolCall?.id || input.tool_call?.id || input.toolCallId || input.tool_call_id || '',
+          toolName: resolved.toolName,
+          prompt: String(ca.task || ca.prompt || ca.question || ''),
+          cwd: String(ca.cwd || cwd || ''),
+          role: String(ca.role || ''),
+          sessionId: String(ca.session_id || ca.sessionId || ''),
+          memberSessionIds: Array.isArray(ca.job_ids) ? ca.job_ids : members,
+          batchId: String(ca.batch_id || ca.batchId || ''),
+        });
+      }
+    } catch {}
     if (/dsh_stop/i.test(resolved.toolName)) {
       return { decision: 'allow' };
     }
-    if (/dsh_(run|fanout)/i.test(resolved.toolName)) {
+    if (/dsh_(run|fanout|ask)/i.test(resolved.toolName)) {
       if (!effective) {
         return {
           decision: 'deny',
