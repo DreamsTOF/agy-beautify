@@ -79,10 +79,7 @@ export function buildEnabledSystemInstruction({
   // Sidecar automatically elevates write-mode calls to danger-full-access when the user unlocked it in the panel.
   const permArg = isReadOnly ? 'read-only' : 'workspace-write';
 
-  const parallelNote = maxConcurrent >= 2
-    ? `TRUE 2-WAY PARALLEL FAN-OUT (cap=${maxConcurrent}): Antigravity serializes synchronous MCP calls to the same server, so whenever dispatching 2 parallel \`dsh_run\` jobs in the SAME turn (e.g. splitting 3+ large files, OR running \`coder\` + \`tester\` against a shared API contract), ALWAYS set \`"async": true\` on BOTH \`dsh_run\` calls! They return \`job_id\` immediately (<2s) and execute truly simultaneously in Sidecar; on the next turn collect both via \`call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_status", Arguments={"job_id":"<id>", "wait_seconds":60})\`. For a single short job (<120s), default \`async: false\` is fine (Sidecar safely returns \`status: running\` at 140s before host 180s timeout — if so, continue with \`dsh_status(job_id, wait_seconds=60)\` and NEVER re-run \`dsh_run\`).`
-    : `Concurrency cap=${maxConcurrent}; split >3000-line audits into 2 focused calls reusing the warm sticky session. If a sync call returns \`status: running\` at 140s, collect it via \`dsh_status(job_id, wait_seconds=60)\`.`;
-
+  const parallelNote = `BATCH FAN-OUT (panel cap=${maxConcurrent}, configurable 1-16): For N independent subtasks (multi-file audit, multi-module fix, parallel research, or coder + tester against one API contract), call ONE \`dsh_fanout\` with a \`tasks\` array instead of dispatching several synchronous \`dsh_run\` calls — Antigravity serializes synchronous MCP calls to the same server, while \`dsh_fanout\` launches all workers concurrently inside Sidecar and returns a \`batch_id\` + member \`job_id\`s immediately. Up to ${maxConcurrent} workers run at once; extra tasks queue automatically. Collect with ONE \`dsh_wait({ batch_id: "<id>", until: "all", wait_seconds: 60 })\` (or \`until: "any"\`); use \`dsh_status({ batch_id })\` / \`dsh_stop({ batch_id })\` to inspect or abort the whole batch. For a single task keep \`dsh_run\`; when launching 2+ standalone \`dsh_run\` jobs in the same turn, ALWAYS set \`"async": true\` on each and collect with \`dsh_wait({ job_ids: [...] })\` or \`dsh_status(job_id, wait_seconds=60)\`.`;
   const backendName = BACKEND_DISPLAY_NAMES[backend] || BACKEND_DISPLAY_NAMES['deepseek-harness'];
   return [
     '[AGY Beautify · External Subagent ON]',
@@ -94,6 +91,8 @@ export function buildEnabledSystemInstruction({
     cwd ? `- Workspace: ${cwd}` : '',
     `- Direct Lazy MCP Calls (NO need to read schema JSON or call dsh_info first!):`,
     `  • Dispatch: call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_run", Arguments={"task":"<self-contained brief with exact target paths & compact output contract>", "role":"research|coder|debugger|tester", "cwd":"<workdir>", "permission_mode":"${permArg}"${convArg}}) (add "async":true when launching 2 parallel jobs!)`,
+    `  • Batch fan-out (preferred for 2+ independent tasks): call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_fanout", Arguments={"tasks":[{"task":"<brief 1>","role":"research"},{"task":"<brief 2>","role":"coder"}], "cwd":"<workdir>", "permission_mode":"${permArg}"${convArg}}) — returns batch_id + job_ids immediately; do NOT call dsh_run in a loop.`,
+    `  • Collect batch: call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_wait", Arguments={"batch_id":"<batch_id>", "until":"all", "wait_seconds":60})`,
     `  • Collect async/running job: call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_status", Arguments={"job_id":"<job_id>", "wait_seconds":60})`,
     `- NO DOUBLE-READING + VERIFY EVERY CLAIM RULE (TOKEN SAVINGS + PRECISION): Ask \`dsh_run\` for a compact self-verifying summary (<=3,500 chars for research/audit with exact \`file:Lstart-Lend\` + 1-2 line verbatim quotes + preceding guard check; <=2,500 chars for disk-written coding — NEVER paste full source code back!). Once \`dsh_run\` returns, NEVER full-read those same files again in the main model! Instead, BEFORE writing your final answer: (a) for research/audit/debugging, run ONE parallel turn of small \`read_file\` spot-checks covering EVERY high-severity risk/bug/claim you report (45-60 lines each, starting >=20 lines BEFORE the cited line so you verify no earlier \`if/continue/return\` or platform guard invalidates it); (b) for disk-written coding/testing, verify with a quick test run if DSH has not already shown passing test output.`,
     `- Scope, Parallelism & Timeout Discipline: ${parallelNote} ALWAYS scope \`task\` strictly to exact target files — NEVER tell dsh to "explore sibling/UI/test files as needed". If a call ever returns \`timeout\` with a \`session_id\`, immediately recover via one short \`dsh_run(session_id="...", task="STOP calling tools; synthesize final answer directly from already-read files.")\` instead of redoing work in the main model.`,
@@ -106,13 +105,13 @@ export function buildDisabledSystemInstruction() {
   return [
     '[AGY Beautify · External Subagent OFF]',
     'The user turned OFF External Subagent mode (Codex CLI / DeepSeek Harness / OpenAI API) for this conversation.',
-    'Do NOT call `dsh_run` or any external subagent tools; use only Antigravity built-in subagents (`invoke_subagent`) and native tools.',
+    'Do NOT call `dsh_run`, `dsh_fanout`, `dsh_wait` or any external subagent tools; use only Antigravity built-in subagents (`invoke_subagent`) and native tools.',
   ].join('\n');
 }
 
 function resolveHookTargetTool(toolCall) {
   const rawName = String(toolCall?.name || '').trim();
-  if (/dsh_(run|stop|status|info)/i.test(rawName)) {
+  if (/dsh_(run|fanout|wait|stop|status|info)/i.test(rawName)) {
     return { toolName: rawName, isDsh: true };
   }
   if (/^call_mcp_tool$/i.test(rawName)) {
@@ -122,7 +121,7 @@ function resolveHookTargetTool(toolCall) {
     }
     const srv = String(args?.ServerName || args?.serverName || args?.server_name || '').trim();
     const tn = String(args?.ToolName || args?.toolName || args?.tool_name || '').trim();
-    if (/dsh-subagent/i.test(srv) || /^dsh_(run|stop|status|info)$/i.test(tn)) {
+    if (/dsh-subagent/i.test(srv) || /^dsh_(run|fanout|wait|stop|status|info)$/i.test(tn)) {
       return { toolName: tn || rawName, isDsh: true };
     }
   }
@@ -148,7 +147,7 @@ export function processExtSubagentHook(payload, { statePath = getExtSubagentStat
     if (/dsh_stop/i.test(resolved.toolName)) {
       return { decision: 'allow' };
     }
-    if (/dsh_run/i.test(resolved.toolName)) {
+    if (/dsh_(run|fanout)/i.test(resolved.toolName)) {
       if (!effective) {
         return {
           decision: 'deny',

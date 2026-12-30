@@ -1155,7 +1155,7 @@ export function sanitizeSettings(raw) {
       ? obj.extSubagentCustomDirective.trim().slice(0, 400)
       : DEFAULT_SETTINGS.extSubagentCustomDirective,
     extSubagentTimeoutSec: Math.round(clamp(obj.extSubagentTimeoutSec, 30, 900, DEFAULT_SETTINGS.extSubagentTimeoutSec)),
-    extSubagentMaxConcurrent: Math.round(clamp(obj.extSubagentMaxConcurrent, 1, 3, DEFAULT_SETTINGS.extSubagentMaxConcurrent)),
+    extSubagentMaxConcurrent: Math.round(clamp(obj.extSubagentMaxConcurrent, 1, 16, DEFAULT_SETTINGS.extSubagentMaxConcurrent)),
     extSubagentCooldownSec: Math.round(clamp(obj.extSubagentCooldownSec, 0, 30, DEFAULT_SETTINGS.extSubagentCooldownSec)),
     extSubagentShowDrawer: bool('extSubagentShowDrawer', DEFAULT_SETTINGS.extSubagentShowDrawer),
     imBridgeEnabled: bool('imBridgeEnabled', DEFAULT_SETTINGS.imBridgeEnabled),

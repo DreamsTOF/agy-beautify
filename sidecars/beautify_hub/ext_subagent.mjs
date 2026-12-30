@@ -321,6 +321,45 @@ export const AUTO_FINALIZE_PROMPT = [
 // can resume via dsh_status(job_id, wait_seconds=60) without ever hitting context deadline exceeded.
 export const MCP_SAFE_SYNC_WAIT_MS = 140_000;
 
+export const MAX_FANOUT_TASKS = 32;
+
+export function clampFanoutConcurrency(requested, ceiling) {
+  const cap = Math.max(1, Math.min(16, Number(ceiling) || 2));
+  const n = Number(requested);
+  return Number.isFinite(n) && n > 0 ? Math.max(1, Math.min(cap, Math.round(n))) : cap;
+}
+
+export function mapFanoutTaskFields(raw) {
+  const item = raw && typeof raw === 'object' ? raw : {};
+  return {
+    ...item,
+    roleId: item.roleId ?? item.role_id ?? '',
+    permissionMode: item.permissionMode ?? item.permission_mode ?? '',
+    modelKey: item.modelKey ?? item.model_key ?? '',
+    reasoningEffort: item.reasoningEffort ?? item.reasoning_effort ?? '',
+    sessionId: item.sessionId ?? item.session_id ?? '',
+    newSession: item.newSession ?? item.new_session ?? false,
+    contextFiles: Array.isArray(item.contextFiles) ? item.contextFiles : (Array.isArray(item.context_files) ? item.context_files : []),
+    acceptanceCriteria: item.acceptanceCriteria ?? item.acceptance_criteria ?? '',
+    outputFormat: item.outputFormat ?? item.output_format ?? '',
+    maxOutputChars: Number(item.maxOutputChars ?? item.max_output_chars) || 0,
+  };
+}
+
+export function normalizeFanoutTasks(tasks = [], defaults = {}) {
+  const list = Array.isArray(tasks) ? tasks : [];
+  const base = mapFanoutTaskFields(defaults);
+  const out = [];
+  for (let i = 0; i < list.length; i++) {
+    const raw = list[i];
+    const item = typeof raw === 'string' ? { task: raw } : (raw && typeof raw === 'object' ? raw : {});
+    const task = String(item.task || '').trim();
+    if (!task) return { ok: false, error: `tasks[${i}].task 不能为空` };
+    out.push({ ...base, ...mapFanoutTaskFields(item), task });
+  }
+  return { ok: true, tasks: out };
+}
+
 export function computeTimeoutPlan(timeoutSec = 360, permissionMode = 'read-only') {
   const sec = Math.max(20, Math.min(900, Math.round(Number(timeoutSec) || 360)));
   const totalMs = sec * 1000;
@@ -547,7 +586,7 @@ export function sanitizeExtSubagentState(raw) {
     rolePresets: sanitizeRolePresets(obj.rolePresets),
     permissionMode: sanitizePermissionMode(obj.permissionMode, 'read-only'),
     timeoutSec: clamp(obj.timeoutSec, 30, 900, 360),
-    maxConcurrent: clamp(obj.maxConcurrent, 1, 3, 2),
+    maxConcurrent: clamp(obj.maxConcurrent, 1, 16, 2),
     cooldownSec: clamp(obj.cooldownSec, 0, 30, 2),
     activeConversationId: typeof obj.activeConversationId === 'string' ? obj.activeConversationId.trim().slice(0, 120) : '',
     activeWorkspacePath: typeof obj.activeWorkspacePath === 'string' ? obj.activeWorkspacePath.trim().slice(0, 400) : '',
@@ -2241,6 +2280,8 @@ export function createExtSubagentManager({
     isPing = false,
     timeoutSec = 0,
     syncWaitMs = 0,
+    jobId: presetJobId = '',
+    skipStagger = false,
   } = {}) => {
     const state = readExtSubagentState(statePath);
     const cleanTask = String(task || '').trim();
@@ -2327,7 +2368,8 @@ export function createExtSubagentManager({
 
     // Reserve concurrency slot atomically BEFORE staggered delay so 2 parallel calls never race
     const idPrefix = effBackend === 'codex-cli' ? 'cdx-' : effBackend === 'openai-api' ? 'api-' : 'dsh-';
-    const jobId = idPrefix + randomUUID().slice(0, 8);
+    const presetId = String(presetJobId || '').trim();
+    const jobId = /^[a-zA-Z0-9._-]{4,64}$/.test(presetId) ? presetId : idPrefix + randomUUID().slice(0, 8);
     if (activeRunIds.size >= state.maxConcurrent) {
       return {
         ok: false,
@@ -2337,7 +2379,7 @@ export function createExtSubagentManager({
     activeRunIds.add(jobId);
 
     // Atomic monotonic stagger between automated dispatches (allows safe 2-way parallel without millisecond burst spikes)
-    if (!fromPanel && state.cooldownSec > 0) {
+    if (!fromPanel && !skipStagger && state.cooldownSec > 0) {
       const nowMs = Date.now();
       const staggerMs = Math.min(15_000, state.cooldownSec * 1000);
       const scheduledAt = Math.max(nowMs, nextDispatchReadyAt);
@@ -3263,6 +3305,9 @@ export function createExtSubagentManager({
   };
 
   const stopAllJobs = () => {
+    for (const id of [...batches.keys()]) {
+      try { stopBatch(id); } catch {}
+    }
     const ids = [...runningProcs.keys()];
     for (const id of ids) stopJob(id);
     return { ok: true, stoppedCount: ids.length };
@@ -3334,6 +3379,270 @@ export function createExtSubagentManager({
     persistHistory();
     emitChanged(true);
     return { ok: true };
+  };
+
+  const MAX_BATCH_HISTORY = 20;
+  const batches = new Map();
+
+
+  const isTerminalJobStatus = status => Boolean(status) && status !== 'running' && status !== 'queued';
+
+  const formatBatchMember = (member, { includeResults = false, maxOutputChars = 2500 } = {}) => {
+    const live = jobs.get(member.jobId);
+    const job = live || member.summary || null;
+    const status = job?.status || member.status || 'queued';
+    const durMs = job ? (Number(job.durationMs) || ((job.endedAt || Date.now()) - (job.startedAt || Date.now()))) : 0;
+    const out = {
+      index: member.index,
+      job_id: member.jobId,
+      status,
+      task_preview: member.taskPreview || job?.taskPreview || '',
+      role: job?.role || member.role || '',
+      role_id: job?.roleId || member.roleId || '',
+      session_id: job?.sessionId || '',
+      model: job ? `${job.provider ? job.provider + '::' : ''}${job.model || ''}` : '',
+      permission: job?.permissionMode || '',
+      duration_s: Number((durMs / 1000).toFixed(1)),
+      prompt_tokens: job ? computePromptTokens(job.usage) : 0,
+      cache_read: job?.usage?.cacheReadTokens || 0,
+      input_cache_hit_pct: job ? computeCacheHitPct(job.usage) : 0,
+      output_tokens: job?.usage?.outputTokens || 0,
+      error: member.error || job?.error || '',
+    };
+    if (includeResults && isTerminalJobStatus(status) && job?.finalText) {
+      const text = String(job.finalText);
+      const cap = Math.max(200, Math.min(12000, Number(maxOutputChars) || 2500));
+      out.result = text.length > cap ? text.slice(0, cap) + `\n...[trimmed ${text.length - cap} chars]` : text;
+    }
+    return out;
+  };
+
+  const formatBatchSummary = batch => {
+    const members = batch.members.map(m => formatBatchMember(m));
+    const running = members.filter(m => m.status === 'running').length;
+    const queued = members.filter(m => m.status === 'queued').length;
+    const completed = members.filter(m => m.status === 'completed').length;
+    const failed = members.filter(m => ['failed', 'timeout', 'error', 'aborted'].includes(m.status)).length;
+    const done = running === 0 && queued === 0;
+    return {
+      batch_id: batch.batchId,
+      status: batch.stopped ? 'aborted' : (done ? 'completed' : 'running'),
+      until: batch.until,
+      limit: batch.limit,
+      total: batch.total,
+      running, queued, completed, failed,
+      created_at: batch.createdAt,
+      members,
+    };
+  };
+
+  const waitForBatch = async ({ batchId = '', jobIds = [], until = '', waitMs = 0, includeResults = false, maxOutputChars = 0 } = {}) => {
+    const id = String(batchId || '').trim();
+    const batch = id ? batches.get(id) : null;
+    if (id && !batch) return { ok: false, code: 'batch-not-found', error: `未找到批次 ${id}` };
+    const ids = Array.isArray(jobIds) ? jobIds.map(x => String(x || '').trim()).filter(Boolean) : [];
+    let members = [];
+    if (batch) {
+      members = batch.members.map(m => ({ ...m }));
+    } else if (ids.length) {
+      members = ids.map((jid, index) => {
+        const job = jobs.get(jid);
+        return {
+          index,
+          jobId: jid,
+          role: job?.role || '',
+          roleId: job?.roleId || '',
+          taskPreview: job?.taskPreview || '',
+          status: job?.status || 'missing',
+          error: job ? '' : '未找到任务',
+          summary: job ? formatJobSummary(job) : null,
+        };
+      });
+    } else {
+      return { ok: false, code: 'members-required', error: '需要 batch_id 或 job_ids' };
+    }
+    const effUntil = until === 'any' ? 'any' : (until === 'all' ? 'all' : (batch?.until === 'any' ? 'any' : 'all'));
+    const statusOf = m => (jobs.get(m.jobId)?.status || m.status || 'queued');
+    const check = () => {
+      const statuses = members.map(statusOf);
+      const doneCount = statuses.filter(isTerminalJobStatus).length;
+      const reached = effUntil === 'any' ? doneCount >= 1 : doneCount === members.length;
+      return { reached, statuses, doneCount };
+    };
+    const effWaitMs = Math.max(0, Math.min(120000, Number(waitMs) || 0));
+    const started = Date.now();
+    let st = check();
+    while (!st.reached && effWaitMs > 0 && Date.now() - started < effWaitMs) {
+      await new Promise(r => setTimeout(r, 120));
+      st = check();
+    }
+    const timedOut = !st.reached && effWaitMs > 0;
+    const detail = members.map(m => formatBatchMember(m, { includeResults, maxOutputChars }));
+    const pending = st.statuses.filter(s => s === 'running' || s === 'queued').length;
+    const failed = st.statuses.filter(s => ['failed', 'timeout', 'error', 'aborted'].includes(s)).length;
+    return {
+      ok: true,
+      batch_id: batch?.batchId || '',
+      until: effUntil,
+      reached: st.reached,
+      timed_out: timedOut,
+      elapsed_ms: Date.now() - started,
+      total: members.length,
+      done: st.doneCount,
+      pending,
+      failed,
+      members: detail,
+    };
+  };
+
+  const stopBatch = batchId => {
+    const id = String(batchId || '').trim();
+    const batch = batches.get(id);
+    if (!batch) return { ok: false, error: `未找到批次 ${id}` };
+    batch.stopped = true;
+    let stopped = 0;
+    for (const m of batch.members) {
+      const job = jobs.get(m.jobId);
+      if (job?.status === 'running') {
+        stopJob(m.jobId);
+        stopped++;
+      } else if (m.status === 'queued') {
+        m.status = 'aborted';
+        m.error = m.error || '批次已中止';
+      }
+    }
+    emitChanged(true);
+    return { ok: true, batch_id: id, stopped, ...formatBatchSummary(batch) };
+  };
+
+  const runFanout = async ({
+    tasks = [],
+    defaults = {},
+    conversationId = '',
+    maxConcurrent = 0,
+    until = 'all',
+    waitMs = 0,
+    includeResults = false,
+    maxOutputChars = 0,
+    fromPanel = false,
+  } = {}) => {
+    const state = readExtSubagentState(statePath);
+    const targetConvId = String(conversationId || state.activeConversationId || '').trim();
+    if (!fromPanel && !isExtSubagentEffective(state, targetConvId)) {
+      return { ok: false, disabled: true, error: '外部子代理开关当前已关闭，请仅使用 Antigravity 内置子代理 (invoke_subagent) 或原生工具。' };
+    }
+    const normalized = normalizeFanoutTasks(tasks, defaults);
+    if (!normalized.ok) return normalized;
+    if (!normalized.tasks.length) return { ok: false, error: 'tasks 至少需要 1 项' };
+    if (normalized.tasks.length > MAX_FANOUT_TASKS) return { ok: false, error: `tasks 最多 ${MAX_FANOUT_TASKS} 项` };
+    const limit = clampFanoutConcurrency(maxConcurrent, state.maxConcurrent);
+    const batchId = 'batch-' + randomUUID().slice(0, 8);
+    const batchUntil = until === 'any' ? 'any' : 'all';
+    const batch = {
+      batchId,
+      conversationId: targetConvId,
+      createdAt: Date.now(),
+      until: batchUntil,
+      limit,
+      total: normalized.tasks.length,
+      stopped: false,
+      members: normalized.tasks.map((taskDef, index) => ({
+        index,
+        jobId: 'dsh-' + randomUUID().slice(0, 8),
+        role: String(taskDef.role || taskDef.roleId || ''),
+        roleId: String(taskDef.roleId || ''),
+        taskPreview: String(taskDef.task || '').replace(/\s+/g, ' ').slice(0, 120),
+        status: 'queued',
+        error: '',
+        summary: null,
+      })),
+    };
+    batches.set(batchId, batch);
+    if (batches.size > MAX_BATCH_HISTORY) {
+      for (const [id, b] of batches) {
+        if (batches.size <= MAX_BATCH_HISTORY) break;
+        if (id === batchId) continue;
+        if (b.members.some(m => jobs.get(m.jobId)?.status === 'running')) continue;
+        batches.delete(id);
+      }
+    }
+    emitChanged(true);
+    const launchLoop = async () => {
+      for (const member of batch.members) {
+        if (batch.stopped) {
+          member.status = 'aborted';
+          member.error = member.error || '批次已中止';
+          continue;
+        }
+        while (!batch.stopped && countRunning() >= limit) {
+          await new Promise(r => setTimeout(r, 120));
+        }
+        if (batch.stopped) {
+          member.status = 'aborted';
+          member.error = member.error || '批次已中止';
+          continue;
+        }
+        const taskDef = normalized.tasks[member.index];
+        member.status = 'running';
+        try {
+          const res = await runTask({
+            ...taskDef,
+            jobId: member.jobId,
+            conversationId: targetConvId,
+            async: true,
+            fromPanel,
+            skipStagger: true,
+          });
+          if (res?.ok && res.job) {
+            member.summary = res.job;
+            member.status = res.job.status || 'running';
+            member.error = res.job.error || '';
+            if (res.job.role) member.role = res.job.role;
+          } else {
+            member.status = 'failed';
+            member.error = res?.error || '派发失败';
+          }
+        } catch (err) {
+          member.status = 'failed';
+          member.error = err?.message || String(err);
+        }
+      }
+      emitChanged(true);
+    };
+    void launchLoop().catch(() => {});
+    const firstWave = Math.min(limit, batch.members.length);
+    const startDeadline = Date.now() + 3000;
+    while (Date.now() < startDeadline) {
+      const launched = batch.members.filter(m => m.status !== 'queued').length;
+      if (launched >= firstWave || batch.members.every(m => m.status !== 'queued')) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    let waitResult = null;
+    const effWaitMs = Math.max(0, Math.min(120000, Number(waitMs) || 0));
+    if (effWaitMs > 0) {
+      waitResult = await waitForBatch({ batchId, until: batchUntil, waitMs: effWaitMs, includeResults, maxOutputChars });
+    }
+    const summary = formatBatchSummary(batch);
+    return {
+      ok: true,
+      batch_id: batchId,
+      until: batchUntil,
+      limit,
+      total: batch.total,
+      running: summary.running,
+      queued: summary.queued,
+      completed: summary.completed,
+      failed: summary.failed,
+      members: summary.members,
+      ...(waitResult ? { wait: waitResult } : {}),
+    };
+  };
+
+  const listBatches = ({ conversationId = '', limit = 10 } = {}) => {
+    const cid = String(conversationId || '').trim();
+    const all = [...batches.values()].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    const filtered = cid ? all.filter(b => !b.conversationId || b.conversationId === cid) : all;
+    return filtered.slice(0, Math.max(1, Math.min(30, Number(limit) || 10))).map(formatBatchSummary);
   };
 
   const resetStickySessions = (conversationId = '') => {
@@ -3615,6 +3924,7 @@ export function createExtSubagentManager({
       anyBackendReady,
       lastPing: lastPingResult,
       bridgeReady: Boolean(bridgeInfo?.port),
+      batches: listBatches({ conversationId: cid, limit: 10 }),
       runningCount: runningJobs.length,
       convJobs,
       strictConvJobs: strictConvJobs.slice(0, 20).map(formatJobSummary),
@@ -3663,16 +3973,51 @@ export function createExtSubagentManager({
           const result = await runTask(bridgePayload);
           sendJson(200, result);
         } else if (urlPath === '/bridge/status') {
+          const batchId = String(payload.batchId || '').trim();
           const id = String(payload.jobId || '').trim();
           const waitSec = Math.max(0, Math.min(120, Number(payload.waitSeconds) || 0));
-          if (id) {
+          if (batchId) {
+            const batch = batches.get(batchId);
+            if (!batch) {
+              sendJson(200, { ok: false, error: `未找到批次 ${batchId}` });
+            } else {
+              const waitRes = waitSec > 0
+                ? await waitForBatch({ batchId, until: payload.until || '', waitMs: waitSec * 1000, includeResults: Boolean(payload.includeResults), maxOutputChars: Number(payload.maxOutputChars) || 0 })
+                : null;
+              sendJson(200, { ok: true, batch: formatBatchSummary(batch), ...(waitRes ? { wait: waitRes } : {}) });
+            }
+          } else if (id) {
             const snap = waitSec > 0 ? await waitForJob(id, waitSec * 1000) : (jobs.get(id) ? formatJobSummary(jobs.get(id)) : null);
             sendJson(200, snap ? { ok: true, job: snap } : { ok: false, error: `未找到任务 ${id}` });
           } else {
-            sendJson(200, { ok: true, jobs: listJobs({ conversationId: payload.conversationId || '', limit: 15 }) });
+            sendJson(200, { ok: true, jobs: listJobs({ conversationId: payload.conversationId || '', limit: 15 }), batches: listBatches({ conversationId: payload.conversationId || '', limit: 10 }) });
           }
+        } else if (urlPath === '/bridge/fanout') {
+          const result = await runFanout({
+            tasks: payload.tasks || [],
+            defaults: payload.defaults || {},
+            conversationId: payload.conversationId || '',
+            maxConcurrent: Number(payload.maxConcurrent) || 0,
+            until: payload.until || 'all',
+            waitMs: Math.max(0, Math.min(120000, Number(payload.waitMs) || 0)),
+            includeResults: Boolean(payload.includeResults),
+            maxOutputChars: Number(payload.maxOutputChars) || 0,
+            fromPanel: Boolean(payload.fromPanel),
+          });
+          sendJson(200, result);
+        } else if (urlPath === '/bridge/wait') {
+          const result = await waitForBatch({
+            batchId: payload.batchId || '',
+            jobIds: Array.isArray(payload.jobIds) ? payload.jobIds : [],
+            until: payload.until || '',
+            waitMs: Math.max(0, Math.min(120000, Number(payload.waitMs) || 0)),
+            includeResults: Boolean(payload.includeResults),
+            maxOutputChars: Number(payload.maxOutputChars) || 0,
+          });
+          sendJson(200, result);
         } else if (urlPath === '/bridge/stop') {
-          sendJson(200, stopJob(payload.jobId || ''));
+          const batchId = String(payload.batchId || '').trim();
+          sendJson(200, batchId ? stopBatch(batchId) : stopJob(payload.jobId || ''));
         } else if (urlPath === '/bridge/reset-sessions') {
           sendJson(200, resetStickySessions(payload.conversationId || ''));
         } else {
@@ -3748,6 +4093,10 @@ export function createExtSubagentManager({
     resetCircuitBreaker,
     resetStickySessions,
     runTask,
+    runFanout,
+    waitForBatch,
+    stopBatch,
+    listBatches,
     waitForJob,
     stopJob,
     stopAllJobs,

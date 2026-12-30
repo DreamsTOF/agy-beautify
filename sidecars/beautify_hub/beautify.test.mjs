@@ -18,6 +18,7 @@ import {
   buildUnifiedModelCatalog,
   capPermissionMode,
   claimDraftOverrideForConversation,
+  clampFanoutConcurrency,
   compareConversationBenchmarks,
   computeCacheHitPct,
   computePromptTokens,
@@ -29,8 +30,10 @@ import {
   isExtSubagentEffective,
   isRiskOrRateLimitError,
   makeStickySessionKey,
+  MAX_FANOUT_TASKS,
   MCP_SAFE_SYNC_WAIT_MS,
   mutateExtSubagentState,
+  normalizeFanoutTasks,
   ORCHESTRATION_MODES,
   parseDesktopModelCatalog,
   parseDshJsonLine,
@@ -2170,7 +2173,7 @@ test('External CLI Subagent (DeepSeek Harness): state gating, permission ceiling
     const initRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05' } }, { configDir: root });
     assert.equal(initRes.result.serverInfo.name, 'agy-dsh-subagent');
     const listRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }, { configDir: root });
-    assert.deepEqual(listRes.result.tools.map(t => t.name), ['dsh_run', 'dsh_status', 'dsh_stop', 'dsh_info']);
+    assert.deepEqual(listRes.result.tools.map(t => t.name), ['dsh_run', 'dsh_fanout', 'dsh_wait', 'dsh_status', 'dsh_stop', 'dsh_info']);
 
     const callBlocked = await handleMcpJsonRpc({
       jsonrpc: '2.0',
@@ -2780,7 +2783,9 @@ test('External CLI Subagent v4.1: scope/step discipline guardrails, soft-timeout
     const h = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-scope', cwd: root }, { statePath });
     const sys = h.injectSteps?.[0]?.systemMessage?.systemMessage || '';
     assert.match(sys, /NO DOUBLE-READING/);
-    assert.match(sys, /2-WAY PARALLEL FAN-OUT/);
+    assert.match(sys, /BATCH FAN-OUT/);
+    assert.match(sys, /dsh_fanout/);
+    assert.match(sys, /dsh_wait/);
     assert.match(sys, /NEVER full-read those same files again/);
     assert.match(sys, /STOP calling tools; synthesize final answer/);
     assert.match(freshPrompt, /Self-Verifying Compact Return/);
@@ -6376,3 +6381,83 @@ test('Issue #28: baseline sinceMs filtering, quota force-refresh bypassing cache
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('DSH fanout & wait: batch protocol, queue helpers, MCP tools, hook gate and concurrency ceiling', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-dsh-fanout-'));
+  try {
+    // 1. Concurrency ceiling raised to 16 & fanout limit helpers
+    assert.equal(DEFAULT_EXT_SUBAGENT_STATE.maxConcurrent, 2);
+    const statePath = join(root, 'ext-subagent-state.json');
+    updateExtSubagentState({ maxConcurrent: 99 }, statePath);
+    assert.equal(readExtSubagentState(statePath).maxConcurrent, 16);
+    assert.equal(sanitizeSettings({ extSubagentMaxConcurrent: 99 }).extSubagentMaxConcurrent, 16);
+    assert.equal(sanitizeSettings({ extSubagentMaxConcurrent: 0 }).extSubagentMaxConcurrent, 1);
+    assert.equal(clampFanoutConcurrency(0, 8), 8);
+    assert.equal(clampFanoutConcurrency(99, 8), 8);
+    assert.equal(clampFanoutConcurrency(3, 16), 3);
+    assert.equal(clampFanoutConcurrency(5, 3), 3);
+    assert.equal(MAX_FANOUT_TASKS, 32);
+
+    // 2. Task normalization maps snake_case MCP fields to runTask camelCase
+    const norm = normalizeFanoutTasks(
+      [{ task: 'audit A', role_id: 'coder', permission_mode: 'workspace-write', model_key: 'new-api::group/hy4f', context_files: ['a.js'], acceptance_criteria: 'pass', output_format: 'json', max_output_chars: 1500, new_session: true, session_id: 'session-1' }],
+      { cwd: root, role: '代码调研员' },
+    );
+    assert.equal(norm.ok, true);
+    assert.equal(norm.tasks.length, 1);
+    assert.equal(norm.tasks[0].task, 'audit A');
+    assert.equal(norm.tasks[0].roleId, 'coder');
+    assert.equal(norm.tasks[0].permissionMode, 'workspace-write');
+    assert.equal(norm.tasks[0].modelKey, 'new-api::group/hy4f');
+    assert.deepEqual(norm.tasks[0].contextFiles, ['a.js']);
+    assert.equal(norm.tasks[0].acceptanceCriteria, 'pass');
+    assert.equal(norm.tasks[0].outputFormat, 'json');
+    assert.equal(norm.tasks[0].maxOutputChars, 1500);
+    assert.equal(norm.tasks[0].newSession, true);
+    assert.equal(norm.tasks[0].sessionId, 'session-1');
+    assert.equal(norm.tasks[0].cwd, root);
+    assert.equal(normalizeFanoutTasks([{ task: '   ' }]).ok, false);
+    assert.equal(normalizeFanoutTasks([]).tasks.length, 0);
+
+    // 3. MCP tools/list exposes fanout & wait
+    const listRes = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/list' }, { configDir: root });
+    assert.deepEqual(listRes.result.tools.map(t => t.name), ['dsh_run', 'dsh_fanout', 'dsh_wait', 'dsh_status', 'dsh_stop', 'dsh_info']);
+    const fanoutTool = listRes.result.tools.find(t => t.name === 'dsh_fanout');
+    assert.ok(fanoutTool.inputSchema.properties.tasks);
+    assert.deepEqual(fanoutTool.inputSchema.required, ['tasks']);
+    const waitTool = listRes.result.tools.find(t => t.name === 'dsh_wait');
+    assert.ok(waitTool.inputSchema.properties.batch_id);
+    assert.ok(waitTool.inputSchema.properties.until.enum.includes('any'));
+
+    // 4. Disabled gate for dsh_fanout; dsh_wait reports unknown batch; dsh_stop validates args
+    updateExtSubagentState({ moduleEnabled: false, globalEnabled: false }, statePath);
+    const fanoutOff = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'dsh_fanout', arguments: { tasks: [{ task: 'x' }] } } }, { configDir: root });
+    assert.equal(fanoutOff.result.isError, true);
+    assert.match(fanoutOff.result.content[0].text, /DISABLED/);
+    const waitMissing = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'dsh_wait', arguments: { batch_id: 'batch-nope' } } }, { configDir: root });
+    assert.equal(waitMissing.result.isError, true);
+    assert.match(waitMissing.result.content[0].text, /未找到批次|batch-not-found/);
+    const stopMissing = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'dsh_stop', arguments: {} } }, { configDir: root });
+    assert.equal(stopMissing.result.isError, true);
+
+    // 5. Hook gate: fanout follows the switch, wait always allowed; prompt teaches fanout
+    updateExtSubagentState({ moduleEnabled: true, globalEnabled: false, sessionOverrides: {} }, statePath);
+    const denyFanout = processExtSubagentHook({ hookEventName: 'PreToolUse', conversationId: 'conv-fan', toolCall: { name: 'call_mcp_tool', arguments: { ServerName: 'agy-beautify_agy-dsh-subagent', ToolName: 'dsh_fanout' } } }, { statePath });
+    assert.equal(denyFanout.decision, 'deny');
+    const allowWaitOff = processExtSubagentHook({ hookEventName: 'PreToolUse', conversationId: 'conv-fan', toolCall: { name: 'dsh_wait' } }, { statePath });
+    assert.equal(allowWaitOff.decision, 'allow');
+    setConversationOverride('conv-fan', 'on', statePath);
+    const allowFanout = processExtSubagentHook({ hookEventName: 'PreToolUse', conversationId: 'conv-fan', toolCall: { name: 'dsh_fanout' } }, { statePath });
+    assert.equal(allowFanout.decision, 'allow');
+    const hookOn = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-fan', cwd: root }, { statePath });
+    const sys = hookOn.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+    assert.match(sys, /BATCH FAN-OUT/);
+    assert.match(sys, /dsh_fanout/);
+    assert.match(sys, /dsh_wait/);
+    assert.match(sys, /"async": true/);
+    assert.match(sys, /panel cap=16/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+

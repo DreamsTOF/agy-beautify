@@ -1357,7 +1357,7 @@ export function createSidebarHtml() {
 
           <div class="slider-row" style="margin-top:9px;">
             <div class="slider-head"><span>最大并发子代理数</span><span id="valExtConc">2 路</span></div>
-            <input id="rngExtConc" type="range" min="1" max="3" step="1" value="2" />
+            <input id="rngExtConc" type="range" min="1" max="16" step="1" value="2" />
           </div>
           <div class="slider-row">
             <div class="slider-head"><span>防风控错峰间隔</span><span id="valExtCool">2 s</span></div>

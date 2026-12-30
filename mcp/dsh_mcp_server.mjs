@@ -19,14 +19,14 @@ disableElectronAsar();
 
 const SERVER_INFO = {
   name: 'agy-dsh-subagent',
-  version: '2.1.0',
+  version: '2.2.0',
 };
 
 export const DSH_MCP_TOOLS = [
   {
     name: 'dsh_run',
     description:
-      'Dispatch a coding, codebase-exploration, analysis, or debugging subtask to the user\'s active External Subagent backend (DeepSeek Harness CLI, Official OpenAI Codex CLI, or OpenAI-compatible API). Only works when the user turned ON the External Subagent switch in AGY Beautify. Supports optional model/provider/role selection (bounded by routing policy & whitelist) and session_id resume for high KV cache hit.',
+      'Dispatch a coding, codebase-exploration, analysis, or debugging subtask to the user\'s active External Subagent backend (DeepSeek Harness CLI, Official OpenAI Codex CLI, or OpenAI-compatible API). Only works when the user turned ON the External Subagent switch in AGY Beautify. Supports optional model/provider/role selection (bounded by routing policy & whitelist) and session_id resume for high KV cache hit. For N independent subtasks in ONE call, use dsh_fanout instead of multiple synchronous dsh_run calls.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -108,15 +108,86 @@ export const DSH_MCP_TOOLS = [
     },
   },
   {
+    name: 'dsh_fanout',
+    description:
+      'Fan out N independent subtasks to the External Subagent backend (DeepSeek Harness CLI, Codex CLI, or OpenAI-compatible API) in ONE call. Use this instead of multiple synchronous dsh_run calls when work splits across files, modules, bugs, or review angles: Antigravity serializes synchronous MCP calls to the same server, while dsh_fanout launches workers concurrently inside the sidecar. Returns batch_id and member job_ids immediately; up to maxConcurrent workers run at once (panel setting, 1-16; extra tasks queue automatically). Collect results with dsh_wait({ batch_id, until: "all"|"any", wait_seconds: 60 }).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tasks: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              task: { type: 'string', description: 'Clear, self-contained task brief for this worker.' },
+              role: { type: 'string' },
+              role_id: { type: 'string', enum: ['research', 'coder', 'debugger', 'tester'] },
+              cwd: { type: 'string' },
+              permission_mode: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] },
+              session_id: { type: 'string' },
+              new_session: { type: 'boolean' },
+              context_files: { type: 'array', items: { type: 'string' } },
+              acceptance_criteria: { type: 'string' },
+              output_format: { type: 'string', enum: ['concise', 'bullets', 'table', 'json', 'patch_plan'] },
+              max_output_chars: { type: 'number' },
+              model_key: { type: 'string' },
+              provider: { type: 'string' },
+              model: { type: 'string' },
+              reasoning_effort: { type: 'string', enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] },
+            },
+            required: ['task'],
+          },
+          description: 'Array of 1-32 independent subtasks. Each item is a full dsh_run-like task definition.',
+        },
+        cwd: { type: 'string', description: 'Default working directory applied to tasks without their own cwd.' },
+        role: { type: 'string', description: 'Default role label applied to tasks without their own role.' },
+        role_id: { type: 'string', enum: ['research', 'coder', 'debugger', 'tester'], description: 'Default role preset ID applied to tasks without their own role_id.' },
+        permission_mode: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'], description: 'Default sandbox mode for all tasks (capped by the user permission ceiling).' },
+        model_key: { type: 'string' },
+        provider: { type: 'string' },
+        model: { type: 'string' },
+        reasoning_effort: { type: 'string' },
+        max_concurrent: { type: 'number', description: 'Optional concurrency for this batch (1..panel maxConcurrent). Defaults to panel maxConcurrent.' },
+        until: { type: 'string', enum: ['all', 'any'], description: 'Batch completion condition used when wait_seconds > 0. Default "all".' },
+        wait_seconds: { type: 'number', description: 'Optional bounded wait (0-120, default 0 = return immediately with batch_id and queued/running members).' },
+        include_results: { type: 'boolean', description: 'Include trimmed finalText results for completed members when waiting.' },
+        max_output_chars: { type: 'number', description: 'Per-member result character cap (default 2500).' },
+        conversation_id: { type: 'string' },
+      },
+      required: ['tasks'],
+    },
+  },
+  {
+    name: 'dsh_wait',
+    description:
+      'Await or inspect a batch of External Subagent jobs (created by dsh_fanout or multiple async dsh_run calls). Pass batch_id or job_ids, until: "all" (default) or "any", and wait_seconds (0-60, default 0 = immediate inspect). Returns per-member status and trimmed results for terminal members.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        batch_id: { type: 'string', description: 'Batch ID returned by dsh_fanout.' },
+        job_ids: { type: 'array', items: { type: 'string' }, description: 'Optional explicit list of job IDs to await together.' },
+        until: { type: 'string', enum: ['all', 'any'], description: 'Return when all members are terminal (default) or as soon as one is terminal.' },
+        wait_seconds: { type: 'number', description: 'Seconds to wait (0-60; default 0 = inspect immediately).' },
+        include_results: { type: 'boolean', description: 'Include trimmed finalText for completed members (default true).' },
+        max_output_chars: { type: 'number', description: 'Per-member result character cap (default 2500).' },
+        conversation_id: { type: 'string' },
+      },
+    },
+  },
+  {
     name: 'dsh_status',
     description:
-      'Inspect live progress, recent tool steps, token/cache usage, or final result of an External Subagent job (Codex CLI / DeepSeek Harness / OpenAI API, by job_id) or list recent jobs for this conversation.',
+      'Inspect live progress, recent tool steps, token/cache usage, or final result of an External Subagent job (Codex CLI / DeepSeek Harness / OpenAI API, by job_id), inspect a whole fan-out batch by batch_id, or list recent jobs/batches for this conversation.',
     inputSchema: {
       type: 'object',
       properties: {
         job_id: {
           type: 'string',
-          description: 'Job ID returned by dsh_run. Omit to list recent jobs.',
+          description: 'Job ID returned by dsh_run or dsh_fanout. Omit to list recent jobs.',
+        },
+        batch_id: {
+          type: 'string',
+          description: 'Batch ID returned by dsh_fanout to inspect/wait on all member jobs.',
         },
         conversation_id: {
           type: 'string',
@@ -131,7 +202,7 @@ export const DSH_MCP_TOOLS = [
   },
   {
     name: 'dsh_stop',
-    description: 'Immediately terminate a running External Subagent process tree (Codex CLI / DeepSeek Harness / OpenAI API) by job_id.',
+    description: 'Immediately terminate a running External Subagent process tree (Codex CLI / DeepSeek Harness / OpenAI API) by job_id, or stop an entire fan-out batch by batch_id.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -139,8 +210,11 @@ export const DSH_MCP_TOOLS = [
           type: 'string',
           description: 'Job ID of the running External Subagent to terminate.',
         },
+        batch_id: {
+          type: 'string',
+          description: 'Batch ID returned by dsh_fanout to terminate every running member and cancel queued tasks.',
+        },
       },
-      required: ['job_id'],
     },
   },
   {
@@ -183,7 +257,14 @@ async function callViaBridgeOrLocal(endpoint, payload, { configDir = getExtSubag
   const mgr = getFallbackManager(configDir);
   if (endpoint === '/bridge/info') return { ok: true, snapshot: mgr.getSnapshot(payload.conversationId || '') };
   if (endpoint === '/bridge/run') return await mgr.runTask(payload);
+  if (endpoint === '/bridge/fanout') return await mgr.runFanout(payload);
+  if (endpoint === '/bridge/wait') return await mgr.waitForBatch(payload);
   if (endpoint === '/bridge/status') {
+    if (payload.batchId) {
+      const waitSec = Math.max(0, Math.min(60, Number(payload.waitSeconds) || 0));
+      const waitRes = await mgr.waitForBatch({ batchId: payload.batchId, until: payload.until || '', waitMs: waitSec * 1000, includeResults: false });
+      return waitRes?.ok ? { ok: true, batch: { batch_id: waitRes.batch_id, until: waitRes.until, members: waitRes.members }, wait: waitRes } : waitRes;
+    }
     if (payload.jobId) {
       const waitSec = Math.max(0, Math.min(60, Number(payload.waitSeconds) || 0));
       const job = waitSec > 0
@@ -193,7 +274,7 @@ async function callViaBridgeOrLocal(endpoint, payload, { configDir = getExtSubag
     }
     return { ok: true, jobs: mgr.listJobs({ conversationId: payload.conversationId || '', limit: 15 }) };
   }
-  if (endpoint === '/bridge/stop') return mgr.stopJob(payload.jobId || '');
+  if (endpoint === '/bridge/stop') return payload.batchId ? mgr.stopBatch(payload.batchId) : mgr.stopJob(payload.jobId || '');
   return { ok: false, error: `Unknown endpoint ${endpoint}` };
 }
 
@@ -254,6 +335,57 @@ function formatCompactJobForLlm(job, configDir = '') {
   return lines.join('\n');
 }
 
+function formatFanoutForLlm(res) {
+  if (!res?.ok) return `[DSH Fanout failed] ${res?.error || 'Unknown error'}`;
+  const lines = [
+    `[DSH Fanout · ${res.batch_id}]`,
+    `- batch_id: ${res.batch_id}`,
+    `- until: ${res.until} | limit: ${res.limit} | total: ${res.total} | running: ${res.running} | queued: ${res.queued} | completed: ${res.completed} | failed: ${res.failed}`,
+    '- members:',
+  ];
+  for (const m of res.members || []) {
+    lines.push(`  - #${m.index + 1} job_id=${m.job_id} status=${m.status} role=${m.role || '-'}${m.session_id ? ` session_id=${m.session_id}` : ''}${m.error ? ` error=${m.error}` : ''} task=${JSON.stringify(String(m.task_preview || '').slice(0, 80))}`);
+  }
+  if (res.wait) {
+    lines.push('', formatWaitForLlm(res.wait));
+  } else {
+    lines.push('', `- next_action: call dsh_wait({ "batch_id": ${JSON.stringify(res.batch_id)}, "until": ${JSON.stringify(res.until || 'all')}, "wait_seconds": 60 }) to collect results. Do NOT re-dispatch the same tasks.`);
+  }
+  return lines.join('\n');
+}
+
+function formatWaitForLlm(res) {
+  if (!res) return 'No batch data.';
+  if (res.ok === false) return `[DSH Batch error] ${res.error || res.code || 'Unknown error'}`;
+  const elapsed = (Number(res.elapsed_ms || 0) / 1000).toFixed(1);
+  const lines = [
+    `[DSH Batch wait${res.batch_id ? ' · ' + res.batch_id : ''} · until=${res.until || 'all'} · reached=${Boolean(res.reached)} · ${elapsed}s]`,
+    `- total: ${res.total} | done: ${res.done} | pending: ${res.pending} | failed: ${res.failed}${res.timed_out ? ' | timed_out: true' : ''}`,
+  ];
+  if (!res.reached && Number(res.pending) > 0) {
+    lines.push(`- next_action: call dsh_wait({ "batch_id": ${JSON.stringify(res.batch_id || '')}, "until": ${JSON.stringify(res.until || 'all')}, "wait_seconds": 60 }) to keep waiting. Do NOT re-dispatch.`);
+  }
+  let totalChars = lines.join('\n').length;
+  const maxTotal = 52000;
+  let truncated = false;
+  for (const m of res.members || []) {
+    const head = `- #${m.index + 1} job_id=${m.job_id} status=${m.status} role=${m.role || '-'}${m.session_id ? ` session_id=${m.session_id}` : ''}${m.duration_s ? ` duration=${m.duration_s}s` : ''}${m.error ? ` error=${m.error}` : ''}`;
+    lines.push(head);
+    totalChars += head.length;
+    if (m.result !== undefined && !truncated) {
+      let block = '  --- Result ---\n' + String(m.result).split('\n').map(l => '  ' + l).join('\n');
+      if (totalChars + block.length > maxTotal) {
+        block = block.slice(0, Math.max(200, maxTotal - totalChars)) + '\n  ...[batch output trimmed to keep main context lean]';
+        truncated = true;
+      }
+      lines.push(block);
+      totalChars += block.length;
+    } else if (m.status === 'running' || m.status === 'queued') {
+      lines.push('  (still running)');
+    }
+  }
+  return lines.join('\n');
+}
 export async function executeDshMcpTool(name, args = {}, { configDir = getExtSubagentDir() } = {}) {
   const a = args && typeof args === 'object' ? args : {};
   const state = readExtSubagentState(getExtSubagentStatePath(configDir));
@@ -302,6 +434,7 @@ export async function executeDshMcpTool(name, args = {}, { configDir = getExtSub
       backend: snap.effectiveBackend || snap.backend || 'deepseek-harness',
       desktopFreeModelCount: snap.detected?.desktopFreeModelCount || 0,
       runningCount: snap.runningCount || 0,
+      batches: snap.batches || [],
       lastSessionId: snap.lastSessionId || '',
     };
     return { content: [{ type: 'text', text: JSON.stringify(summary, null, 2) }], isError: false };
@@ -350,8 +483,73 @@ export async function executeDshMcpTool(name, args = {}, { configDir = getExtSub
     };
   }
 
+  if (name === 'dsh_fanout') {
+    if (!isExtSubagentEffective(state, convId)) {
+      return {
+        content: [{
+          type: 'text',
+          text: 'External Subagent (Codex CLI / DeepSeek Harness / OpenAI API) is currently DISABLED in the AGY Beautify control panel for this conversation. Do NOT retry dsh_fanout; use Antigravity built-in subagents (invoke_subagent) or native tools instead.',
+        }],
+        isError: true,
+      };
+    }
+    const waitSec = Math.max(0, Math.min(120, Number(a.wait_seconds) || 0));
+    const includeResults = a.include_results !== undefined ? Boolean(a.include_results) : waitSec > 0;
+    const res = await callViaBridgeOrLocal('/bridge/fanout', {
+      tasks: Array.isArray(a.tasks) ? a.tasks : [],
+      defaults: {
+        cwd: a.cwd || '',
+        role: a.role || '',
+        roleId: a.role_id || '',
+        permissionMode: a.permission_mode || '',
+        modelKey: a.model_key || '',
+        provider: a.provider || '',
+        model: a.model || '',
+        reasoningEffort: a.reasoning_effort || '',
+      },
+      conversationId: convId,
+      maxConcurrent: Number(a.max_concurrent) || 0,
+      until: a.until || 'all',
+      waitMs: waitSec * 1000,
+      includeResults,
+      maxOutputChars: Number(a.max_output_chars) || 0,
+      fromPanel: false,
+    }, { configDir, timeoutMs: (waitSec + 30) * 1000 });
+    if (!res?.ok) {
+      return {
+        content: [{ type: 'text', text: `External subagent fanout failed: ${res?.error || 'Unknown error'}` }],
+        isError: true,
+      };
+    }
+    return {
+      content: [{ type: 'text', text: formatFanoutForLlm(res) }],
+      isError: false,
+    };
+  }
+
+  if (name === 'dsh_wait') {
+    const waitSec = Math.max(0, Math.min(60, Number(a.wait_seconds) || 0));
+    const includeResults = a.include_results !== false;
+    const res = await callViaBridgeOrLocal('/bridge/wait', {
+      batchId: a.batch_id || '',
+      jobIds: Array.isArray(a.job_ids) ? a.job_ids : [],
+      until: a.until || '',
+      waitMs: waitSec * 1000,
+      includeResults,
+      maxOutputChars: Number(a.max_output_chars) || 0,
+    }, { configDir, timeoutMs: (waitSec + 20) * 1000 });
+    if (!res?.ok) {
+      return { content: [{ type: 'text', text: `Batch wait failed: ${res?.error || 'Unknown error'}` }], isError: true };
+    }
+    return { content: [{ type: 'text', text: formatWaitForLlm(res) }], isError: false };
+  }
   if (name === 'dsh_status') {
     const waitSeconds = Math.max(0, Math.min(60, Number(a.wait_seconds) || 0));
+    if (a.batch_id) {
+      const res = await callViaBridgeOrLocal('/bridge/wait', { batchId: a.batch_id, until: '', waitMs: waitSeconds * 1000, includeResults: false }, { configDir, timeoutMs: (waitSeconds + 15) * 1000 });
+      if (!res?.ok) return { content: [{ type: 'text', text: res?.error || 'Batch lookup failed' }], isError: true };
+      return { content: [{ type: 'text', text: formatWaitForLlm(res) }], isError: false };
+    }
     const res = await callViaBridgeOrLocal('/bridge/status', {
       jobId: a.job_id || '',
       conversationId: convId,
@@ -383,7 +581,10 @@ export async function executeDshMcpTool(name, args = {}, { configDir = getExtSub
   }
 
   if (name === 'dsh_stop') {
-    const res = await callViaBridgeOrLocal('/bridge/stop', { jobId: a.job_id || '' }, { configDir, timeoutMs: 10_000 });
+    if (!a.job_id && !a.batch_id) {
+      return { content: [{ type: 'text', text: 'dsh_stop requires job_id or batch_id' }], isError: true };
+    }
+    const res = await callViaBridgeOrLocal('/bridge/stop', a.batch_id ? { batchId: a.batch_id } : { jobId: a.job_id || '' }, { configDir, timeoutMs: 10_000 });
     return {
       content: [{ type: 'text', text: JSON.stringify(res, null, 2) }],
       isError: !res?.ok,
