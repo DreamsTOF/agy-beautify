@@ -36,6 +36,7 @@ import {
   parseDshJsonLine,
   parseMainModelLabel,
   pickDefaultModelTarget,
+  readDesktopProfileDefaults,
   readExtSubagentState,
   readNativeDshOfficialModels,
   redactSecrets,
@@ -56,7 +57,50 @@ import {
   parseCodexJsonLine,
   resolveBackendForProvider,
 } from './ext_providers.mjs';
+import { getConfigDir } from './settings.mjs';
 import { processExtSubagentHook } from '../../hooks/ext_subagent_hook.mjs';
+
+test('DSH native PTC profile inheritance: desktop defaults, PTC root & preset bridge', () => {
+  const fakeDshHome = mkdtempSync(join(tmpdir(), 'agy-dsh-native-'));
+  const desktopDir = join(fakeDshHome, 'profiles', 'desktop');
+  mkdirSync(desktopDir, { recursive: true });
+  writeFileSync(join(desktopDir, 'package.json'), JSON.stringify({ dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', 'dsh-compact-batching'] } } }), 'utf8');
+  writeFileSync(join(desktopDir, 'cordis.patch.yml'), [
+    '- id: agent-default-model',
+    '  name: "@deepseek-ai/dsh-agent-default-model"',
+    '  config:',
+    '    provider: new-api',
+    '    model: group/hy4f',
+    '    reasoningEffort: high',
+    '- id: agent-preset-registry',
+    '  name: "@deepseek-ai/dsh-agent-preset-registry"',
+    '  config:',
+    '    selectedDefault: compact-batching',
+    '',
+  ].join('\n'), 'utf8');
+  try {
+    const defaults = readDesktopProfileDefaults(fakeDshHome);
+    assert.equal(defaults.provider, 'new-api');
+    assert.equal(defaults.model, 'group/hy4f');
+    assert.equal(defaults.reasoningEffort, 'high');
+    assert.equal(defaults.selectedDefault, 'compact-batching');
+    assert.ok(defaults.bundles.includes('dsh-compact-batching'));
+    const yml = buildDshOverlayYaml({ provider: 'new-api', model: 'group/hy4f', dshHome: fakeDshHome, defaults });
+    assert.equal(yml.includes('\r'), false);
+    assert.ok(yml.includes('reasoningEffort: high'));
+    assert.ok(yml.includes('selectedDefault: compact-batching'));
+    assert.ok(yml.includes('id: tool-registry-native') && yml.includes('disabled: true'));
+    assert.ok(yml.includes('id: tool-registry-ptc') && yml.includes('disabled: false'));
+    assert.ok(yml.includes('id: agy-dsh-preset-bridge'));
+    const bridgeJs = readFileSync(join(getConfigDir(), 'dsh-preset-bridge.mjs'), 'utf8');
+    assert.ok(bridgeJs.includes('"compact-batching"'));
+    assert.ok(bridgeJs.includes("child.on('agent/created'"));
+    assert.ok(!bridgeJs.includes('__DSH_PRESET_ID__'));
+  } finally {
+    rmSync(fakeDshHome, { recursive: true, force: true });
+  }
+});
+
 import { handleMcpJsonRpc } from '../../mcp/dsh_mcp_server.mjs';
 import { translateUiText } from './i18n_dict.mjs';
 import { encodeQrMatrix, renderQrSvg } from './qr_svg.mjs';

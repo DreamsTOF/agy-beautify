@@ -5,7 +5,7 @@ import http from 'node:http';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { rawFs, withNoAsar } from './raw_fs.mjs';
 import { getConfigDir } from './settings.mjs';
 import {
@@ -1588,6 +1588,7 @@ export function detectDeepSeekHarness({ customPath = '', configDir = '', home = 
  * - Official `deepseek-account` & `deepseek-official`
  */
 export function buildDshOverlayYaml({
+  configDir = getConfigDir(),
   provider = '',
   authMode = 'desktop-models',
   model = 'deepseek-flash',
@@ -1685,6 +1686,26 @@ export function buildDshOverlayYaml({
   lines.push('  config:');
   lines.push('    timeoutMs: 2147483647');
   lines.push('    maxTimeoutMs: 2147483647');
+  // dsh-headless activates tool-registry-native as the host root by default.
+  // Without switching the root to PTC, a mounted PTC preset still exposes
+  // direct native tools instead of run_code + TypeScript SDK bindings.
+  lines.push('- id: tool-registry-native');
+  lines.push('  disabled: true');
+  lines.push('- id: tool-registry-ptc');
+  lines.push('  disabled: false');
+  if (selectedPreset && /^[a-zA-Z0-9._-]+$/.test(selectedPreset)) {
+    const bridgeSrcPath = join(dirname(fileURLToPath(import.meta.url)), 'dsh_preset_bridge.mjs');
+    const bridgeDir = getExtSubagentDir(configDir);
+    mkdirSync(bridgeDir, { recursive: true });
+    try {
+      const bridgeSrc = readFileSync(bridgeSrcPath, 'utf8').replace('__DSH_PRESET_ID__', JSON.stringify(selectedPreset));
+      const bridgePath = join(bridgeDir, 'dsh-preset-bridge.mjs');
+      writeFileSync(bridgePath, bridgeSrc, 'utf8');
+      lines.push('- insert:');
+      lines.push('    - id: agy-dsh-preset-bridge');
+      lines.push(`      name: ${JSON.stringify(pathToFileURL(bridgePath).href)}`);
+    } catch {}
+  }
   return lines.join('\n') + '\n';
 }
 export function ensureDshOverlayFile(configDir, opts) {
@@ -2434,6 +2455,7 @@ export function createExtSubagentManager({
     try {
       if (effBackend === 'deepseek-harness') {
         overlayPath = ensureDshOverlayFile(configDir, {
+          configDir,
           provider: effProvider,
           authMode: authMode || state.dshAuthMode,
           model: effModel,
