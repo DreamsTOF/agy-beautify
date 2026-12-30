@@ -63,14 +63,13 @@ function buildEnabledSystemInstruction({
     '4. SINGLE TASK: dsh_run with "async": true (or a small "wait_ms") follows the same wake rules; collect with dsh_status({ job_id, wait_seconds: 60 }) or dsh_wait({ job_ids: [...] }).',
     '5. NO DOUBLE-READING + VERIFY EVERY CLAIM: dsh_wait / dsh_status returns final results \u2014 work from them and NEVER full-read those same files again. Before repeating any high-risk claim, run ONE parallel read turn of 45-60 line slices starting >=20 lines BEFORE each cited line; for disk-written code, run the tests unless DSH already shows passing output. If a call returns timeout with a session_id, recover with one short dsh_run(session_id, task="STOP calling tools; synthesize final answer directly from already-read files.").',
     `6. Budget: no total task timeout by default; ACP cancels only after 10 minutes with zero streamed events, so long tasks run to completion \u2014 dispatch them and end your turn. ${cacheNote}`,
-    "7. Quick Q&A: dsh_ask({ prompt }). Control: dsh_list_workers(), dsh_status(...), dsh_stop(...). For current external facts, run one concise search_web here, then dispatch synthesis to DSH.",
+    "7. Inspect & control: dsh_info for backend/models/wakeup capability/active workers, dsh_status({ job_id, wait_seconds }) for live progress, dsh_stop({ job_id | batch_id }) to cancel. For current external facts, run one concise search_web here, then dispatch synthesis to DSH.",
     "",
     `CALLS via call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent"${convArg}):`,
     `\u2022 dsh_run {"task":"<outcome + scope + acceptance + output contract>","role":"research|coder|debugger|tester","cwd":"<workdir>","permission_mode":"${permArg}","async": true}`,
     `\u2022 dsh_fanout {"tasks":[{"task":"...","role":"research"},{"task":"...","role":"coder"}],"cwd":"<workdir>","permission_mode":"${permArg}","wait_seconds":0}`,
     '\u2022 dsh_wait {"batch_id":"<batch_id>","until":"all","include_results":true}',
     '\u2022 dsh_status {"job_id":"<job_id>","wait_seconds":60}',
-    '\u2022 dsh_ask {"prompt":"<question>"}',
     cleanDirective ? `User rule (highest priority): ${cleanDirective}` : ""
   ].filter(Boolean).join("\n");
 }
@@ -94,14 +93,14 @@ function extractHookArgs(toolCall) {
 }
 function resolveHookTargetTool(toolCall) {
   const rawName = String(toolCall?.name || "").trim();
-  if (/dsh_(run|fanout|wait|stop|status|info|ask|list_workers)/i.test(rawName)) {
+  if (/dsh_(run|fanout|wait|stop|status|info)/i.test(rawName)) {
     return { toolName: rawName, isDsh: true, args: extractHookArgs(toolCall) };
   }
   if (/^call_mcp_tool$/i.test(rawName)) {
     const args = extractHookArgs(toolCall);
     const srv = String(args.ServerName || args.serverName || args.server_name || "").trim();
     const tn = String(args.ToolName || args.toolName || args.tool_name || "").trim();
-    if (/dsh-subagent/i.test(srv) || /^dsh_(run|fanout|wait|stop|status|info|ask|list_workers)$/i.test(tn)) {
+    if (/dsh-subagent/i.test(srv) || /^dsh_(run|fanout|wait|stop|status|info)$/i.test(tn)) {
       const nestedRaw = args.Arguments ?? args.arguments ?? args.args ?? args.input ?? null;
       let nested = nestedRaw;
       if (typeof nested === "string") {
@@ -151,7 +150,7 @@ function processExtSubagentHook(payload, { statePath = getExtSubagentStatePath()
     if (/dsh_stop/i.test(resolved.toolName)) {
       return { decision: "allow" };
     }
-    if (/dsh_(run|fanout|ask)/i.test(resolved.toolName)) {
+    if (/dsh_(run|fanout)/i.test(resolved.toolName)) {
       if (!effective) {
         return {
           decision: "deny",

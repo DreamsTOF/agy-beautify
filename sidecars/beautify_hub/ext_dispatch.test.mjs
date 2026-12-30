@@ -72,7 +72,7 @@ test('Dispatch wakeup: PreToolUse hook records owner claims that MCP wakeup reso
     assert.equal(waitOwner.conversationId, 'conv-owner-9');
 
     updateExtSubagentState({ moduleEnabled: true, globalEnabled: false, sessionOverrides: {}, conversations: {} }, statePath);
-    const deny = processExtSubagentHook({ hookEventName: 'PreToolUse', conversationId: 'conv-off', toolCall: { name: 'dsh_ask', arguments: { prompt: 'hi' } } }, { statePath });
+    const deny = processExtSubagentHook({ hookEventName: 'PreToolUse', conversationId: 'conv-off', toolCall: { name: 'dsh_run', arguments: { task: 'hi' } } }, { statePath });
     assert.equal(deny.decision, 'deny');
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -169,7 +169,7 @@ test('Dispatch wakeup: bridge /bridge/wake/arm arms a batch and /bridge/wake dis
   }
 }));
 
-test('Dispatch wakeup: MCP list_workers/info expose wakeup capability and dsh_ask respects the OFF gate', async () => {
+test('Dispatch wakeup: MCP info exposes wakeup capability, removed tools are absent and dispatch respects the OFF gate', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-dispatch-mcp-'));
   try {
     const mStatePath = join(root, 'ext-subagent-state.json');
@@ -178,27 +178,28 @@ test('Dispatch wakeup: MCP list_workers/info expose wakeup capability and dsh_as
     const mgr = createExtSubagentManager({ configDir: root });
     const bridge = await mgr.startBridge();
     try {
-      const list = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'dsh_list_workers', arguments: { conversation_id: 'conv-list-a' } } }, { configDir: root });
-      assert.equal(list.result.isError, false);
-      const payload = JSON.parse(list.result.content[0].text);
-      assert.equal(payload.ok, true);
-      assert.equal(payload.enabledForConversation, true);
-      assert.equal(payload.dshTransport, 'auto');
-      assert.equal(typeof payload.wakeupCapability.enabled, 'boolean');
-      assert.equal(Array.isArray(payload.activeWorkers), true);
-      assert.equal(Array.isArray(payload.recentWorkers), true);
-      assert.equal(Array.isArray(payload.batches), true);
+      const tools = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 9, method: 'tools/list', params: {} }, { configDir: root });
+      assert.deepEqual(tools.result.tools.map(t => t.name), ['dsh_run', 'dsh_fanout', 'dsh_wait', 'dsh_status', 'dsh_stop', 'dsh_info']);
 
       const info = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'dsh_info', arguments: { conversation_id: 'conv-list-a' } } }, { configDir: root });
+      assert.equal(info.result.isError, false);
       const infoPayload = JSON.parse(info.result.content[0].text);
+      assert.equal(infoPayload.enabledForConversation, true);
       assert.equal(infoPayload.dshTransport, 'auto');
       assert.equal(typeof infoPayload.wakeupCapability.nativePushAvailable, 'boolean');
       assert.equal(Array.isArray(infoPayload.activeWorkers), true);
       assert.equal(Array.isArray(infoPayload.recentWorkers), true);
+      assert.equal(Array.isArray(infoPayload.batches), true);
 
-      const askBlocked = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'dsh_ask', arguments: { prompt: 'hello', conversation_id: 'conv-list-off' } } }, { configDir: root });
-      assert.equal(askBlocked.result.isError, true);
-      assert.match(askBlocked.result.content[0].text, /DISABLED/);
+      for (const removed of ['dsh_ask', 'dsh_list_workers']) {
+        const res = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: removed, arguments: { conversation_id: 'conv-list-a' } } }, { configDir: root });
+        assert.equal(res.result.isError, true);
+        assert.match(res.result.content[0].text, /Unknown tool/);
+      }
+
+      const blocked = await handleMcpJsonRpc({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'dsh_run', arguments: { task: 'hello', conversation_id: 'conv-list-off' } } }, { configDir: root });
+      assert.equal(blocked.result.isError, true);
+      assert.match(blocked.result.content[0].text, /DISABLED/);
     } finally {
       await mgr.stopBridge();
     }

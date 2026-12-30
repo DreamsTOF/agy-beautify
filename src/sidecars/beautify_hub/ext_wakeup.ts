@@ -3,7 +3,7 @@
 //   * Wake files live under <dataDir>/wakeup/ (owner-claims.json, batches/<batchId>.json).
 //     defaultDataDir() is the agy-beautify config dir: ~/.gemini/config/agy-beautify.
 //   * canonicalToolName() recognises beautify's dsh_* tools (dsh_run / dsh_fanout / dsh_wait /
-//     dsh_status / dsh_stop / dsh_info / dsh_ask / dsh_list_workers), including prefixed MCP
+//     dsh_status / dsh_stop / dsh_info), including prefixed MCP
 //     forms such as mcp__agy-dsh-subagent__dsh_run and call_mcp_tool ToolName="dsh_run".
 //   * Batch records keep the powertools field name `sessionId`; for beautify its semantic is the
 //     worker jobId (dsh-ab12cd34, cdx-xxxxxxxx, api-xxxxxxxx, batch-xxxxxxxx). The same holds for
@@ -44,7 +44,7 @@ const SAFE_BATCH_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,127}$/;
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,127}$/;
 const SAFE_WAKE_TOKEN_RE = /^[a-f0-9]{32,64}$/i;
 const SAFE_PROMPT_HASH_RE = /^[a-f0-9]{64}$/i;
-const CANONICAL_TOOL_RE = /(?:^|[_:/. -])(dsh_(?:run|fanout|wait|status|stop|info|ask|list_workers))$/i;
+const CANONICAL_TOOL_RE = /(?:^|[_:/. -])(dsh_(?:run|fanout|wait|status|stop|info))$/i;
 const ALLOWED_TERMINAL_STATUSES = new Set(['completed', 'failed', 'aborted', 'timeout', 'stale', 'missing']);
 const ACKABLE_STATES = new Set(['armed', 'claimed', 'dispatching', 'sent', 'delivery_unknown', 'fallback']);
 const RETRYABLE_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);

@@ -130,12 +130,9 @@ test('canonicalToolName maps beautify dsh_* tools and jobId shapes stay valid', 
     dsh_status: 'dsh_status',
     dsh_stop: 'dsh_stop',
     dsh_info: 'dsh_info',
-    dsh_ask: 'dsh_ask',
-    dsh_list_workers: 'dsh_list_workers',
-    'mcp__agy-dsh-subagent__dsh_list_workers': 'dsh_list_workers'
   };
   for (const [raw, want] of Object.entries(expected)) assert.equal(canonicalToolName(raw), want, raw);
-  for (const raw of ['call_mcp_tool', 'dsh_unknown', 'dsh_run_backup', 'external_worker_run', '', null, 42]) {
+  for (const raw of ['call_mcp_tool', 'dsh_unknown', 'dsh_run_backup', 'dsh_ask', 'dsh_list_workers', 'external_worker_run', '', null, 42]) {
     assert.equal(canonicalToolName(raw), '', String(raw));
   }
   for (const id of ['dsh-ab12cd34', 'cdx-abcd1234', 'api-abcd1234', 'batch-abcd1234', 'dsh_abc']) {

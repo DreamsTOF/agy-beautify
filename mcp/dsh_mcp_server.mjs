@@ -247,37 +247,6 @@ const DSH_MCP_TOOLS = [
         }
       }
     }
-  },
-  {
-    name: "dsh_ask",
-    description: "Fast single-turn question, architecture check, or second-opinion request on the External Subagent backend (default read-only permission, fresh session, bounded sync wait up to 140s). Use for quick answers only; for substantive coding/exploration tasks use dsh_run or dsh_fanout.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        prompt: { type: "string", description: "Question or prompt for the subagent." },
-        cwd: { type: "string", description: "Optional working directory." },
-        role: { type: "string", description: "Optional short role label." },
-        model_key: { type: "string" },
-        provider: { type: "string" },
-        model: { type: "string" },
-        reasoning_effort: { type: "string", enum: ["none", "minimal", "low", "medium", "high", "xhigh", "max"] },
-        timeout_seconds: { type: "number", description: "Sync wait budget in seconds (5-140, default 120)." },
-        max_output_chars: { type: "number" },
-        conversation_id: { type: "string" }
-      },
-      required: ["prompt"]
-    }
-  },
-  {
-    name: "dsh_list_workers",
-    description: "List active and recent External Subagent workers (jobs/batches) for this conversation, plus the native wakeup capability (wakeupCapability) and DSH transport mode.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        conversation_id: { type: "string" },
-        limit: { type: "number", description: "Max recent workers to return (1-50, default 15)." }
-      }
-    }
   }
 ];
 let fallbackManager = null;
@@ -755,71 +724,6 @@ async function executeDshMcpTool(name, args = {}, { configDir = getExtSubagentDi
       });
     }
     return { content: [{ type: "text", text: formatWaitForLlm(res, { wake }) }], isError: false };
-  }
-  if (name === "dsh_ask") {
-    if (!isExtSubagentEffective(state, convId)) {
-      return {
-        content: [{ type: "text", text: "External Subagent (Codex CLI / DeepSeek Harness / OpenAI API) is currently DISABLED in the AGY Beautify control panel for this conversation. Do NOT retry dsh_ask; use native tools instead." }],
-        isError: true
-      };
-    }
-    const question = String(a.prompt || a.question || "").trim();
-    if (!question) return { content: [{ type: "text", text: "dsh_ask requires a non-empty prompt." }], isError: true };
-    const waitSec = Math.max(5, Math.min(140, Number(a.timeout_seconds) || 120));
-    const timeoutMs = (waitSec + 20) * 1e3;
-    const res = await callViaBridgeOrLocal("/bridge/run", {
-      task: question,
-      cwd: a.cwd || "",
-      role: a.role || "\u5FEB\u95EE\u5FEB\u7B54",
-      roleId: "",
-      modelKey: a.model_key || "",
-      provider: a.provider || "",
-      model: a.model || "",
-      permissionMode: "read-only",
-      reasoningEffort: a.reasoning_effort || "",
-      sessionId: "",
-      newSession: true,
-      contextFiles: [],
-      outputFormat: "concise",
-      maxOutputChars: Number(a.max_output_chars) || 2e3,
-      conversationId: convId,
-      async: false,
-      syncWaitMs: waitSec * 1e3,
-      timeoutSec: Math.max(60, waitSec + 30),
-      fromPanel: false
-    }, { configDir, timeoutMs });
-    if (!res?.ok && !res?.job) {
-      return { content: [{ type: "text", text: `dsh_ask failed: ${res?.error || "Unknown error"}` }], isError: true };
-    }
-    const jobStatus = res.job?.status || "";
-    let wake = null;
-    if (jobStatus === "running" || res.stillRunning) {
-      const jobId = res.job?.jobId || "";
-      wake = await armWakeupForPending({ configDir, convId, toolName: "dsh_ask", args: a, jobIds: jobId ? [jobId] : [], until: "all", notifyOnComplete: a.notify_on_complete !== false, role: a.role || "\u5FEB\u95EE\u5FEB\u7B54" });
-    }
-    return { content: [{ type: "text", text: formatCompactJobForLlm(res.job, configDir, { wake }) }], isError: !res.ok && jobStatus !== "running" };
-  }
-  if (name === "dsh_list_workers") {
-    const res = await callViaBridgeOrLocal("/bridge/info", { conversationId: convId }, { configDir, timeoutMs: 1e4 });
-    const snap = res?.snapshot;
-    if (!snap) {
-      return { content: [{ type: "text", text: JSON.stringify({ ok: false, error: res?.error || "Unable to read status" }) }], isError: true };
-    }
-    const limit = Math.max(1, Math.min(50, Number(a.limit) || 15));
-    const recent = Array.isArray(snap.recentJobs) ? snap.recentJobs : [];
-    const payload = {
-      ok: true,
-      enabledForConversation: snap.effective,
-      backend: snap.effectiveBackend || snap.backend || "deepseek-harness",
-      dshTransport: snap.dshTransport || "auto",
-      defaultModelKey: snap.dshModelKey,
-      permissionCeiling: snap.permissionMode,
-      wakeupCapability: computeWakeupCapability(configDir),
-      activeWorkers: recent.filter((j) => j.status === "running").map(mapWorkerForLlm),
-      recentWorkers: recent.filter((j) => j.status !== "running").slice(0, limit).map(mapWorkerForLlm),
-      batches: snap.batches || []
-    };
-    return { content: [{ type: "text", text: JSON.stringify(payload, null, 2) }], isError: false };
   }
   if (name === "dsh_status") {
     const waitSeconds = Math.max(0, Math.min(60, Number(a.wait_seconds) || 0));

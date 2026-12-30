@@ -9,7 +9,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": ".*(dsh_(run|fanout|wait|stop|status|info|ask|list_workers)|call_mcp_tool).*",
+        "matcher": ".*(dsh_(run|fanout|wait|stop|status|info)|call_mcp_tool).*",
         "hooks": [
           {
             "type": "command",
