@@ -284,6 +284,140 @@ test('dsh-overlay: LLM overlay inherits desktop default model and agent preset c
   assert.equal(presetToolRow?.disabled, true);
 });
 
+test('dsh-overlay: LLM overlay inherits desktop agent plugin rows and tool overrides', async () => {
+  const root = await makeTempDir('beautify-agent-plugins-');
+  const dshHome = path.join(root, 'dsh');
+  const dataDir = path.join(root, 'data');
+  const desktopDir = path.join(dshHome, 'profiles', 'desktop');
+  const mods = path.join(desktopDir, 'node_modules');
+  const writePkg = async (rel, pkg, files) => {
+    const dir = path.join(mods, ...rel.split('/'));
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, 'package.json'), JSON.stringify(pkg), 'utf8');
+    for (const [name, content] of Object.entries(files)) {
+      const target = path.join(dir, name);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, content, 'utf8');
+    }
+  };
+  await mkdir(desktopDir, { recursive: true });
+  await writeFile(
+    path.join(desktopDir, 'cordis.patch.yml'),
+    [
+      '- id: llm-pi-ai',
+      "  name: '@deepseek-ai/dsh-llm-pi-ai'",
+      '  config:',
+      '    providers:',
+      '      new-api:',
+      '        apiKeyEnv: NEW_API_KEY',
+      '        api: openai-completions',
+      '        baseURL: https://new-api.example/v1',
+      '        models:',
+      '          - id: group/m1',
+      '            name: group/m1',
+      '- id: dsh-hashline-edit',
+      '  name: dsh-hashline-edit',
+      '  config:',
+      '    read: true',
+      '    applyPatch: false',
+      '    edit: true',
+      '    rg: true',
+      '- id: compaction-spine',
+      '  name: dsh-live-compact',
+      '  config:',
+      '    thresholdRatio: 0.68',
+      '    retainTokens: 65536',
+      '- id: agent-team',
+      "  name: '@deepseek-ai/dsh-agent-team'",
+      '  config:',
+      '    maxTasks: 1024',
+      '    defaultEnabled: true',
+      '- id: subagent',
+      "  name: '@deepseek-ai/dsh-subagent'",
+      '  config:',
+      '    maxDepth: 2',
+      '    maxActiveSubagents: 1024',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  await writeFile(
+    path.join(desktopDir, 'package.json'),
+    JSON.stringify({
+      dsh: {
+        profile: {
+          bundles: [
+            '@deepseek-ai/dsh-base',
+            'dsh-hashline-edit',
+            'dsh-live-compact',
+            '@wxg-prc-cpg/browser-skill-dsh-plugin',
+            '@anysearch/anysearch-dsh',
+            '@deepseek-ai/dsh-timeline',
+          ],
+        },
+      },
+    }),
+    'utf8',
+  );
+  await writePkg(
+    'dsh-hashline-edit',
+    { name: 'dsh-hashline-edit', main: './lib/index.js', exports: { '.': { default: './lib/index.js' } }, dsh: { bundle: { patch: './cordis.patch.yml' } } },
+    {
+      'cordis.patch.yml': "- insert:\n    - id: dsh-hashline-edit\n      name: dsh-hashline-edit\n      config:\n        read: true\n        applyPatch: true\n",
+      'lib/index.js': 'export function apply() {}\n',
+    },
+  );
+  await writePkg(
+    'dsh-live-compact',
+    { name: 'dsh-live-compact', main: 'shell.js', exports: { '.': './shell.js', './engine': './index.js' }, dsh: { bundle: { patch: './cordis.patch.yml' } } },
+    {
+      'cordis.patch.yml': "- insert:\n    - id: compaction-spine\n      name: dsh-live-compact\n      config:\n        takeoverPresets: true\n",
+      'shell.js': 'export function apply() {}\n',
+      'index.js': 'export const engine = true;\n',
+    },
+  );
+  await writePkg(
+    '@wxg-prc-cpg/browser-skill-dsh-plugin',
+    { name: '@wxg-prc-cpg/browser-skill-dsh-plugin', main: './lib/index.mjs', exports: { '.': { default: './lib/index.mjs' } }, dsh: { bundle: { patch: './cordis.patch.yml' } } },
+    {
+      'cordis.patch.yml': "- insert:\n    - id: browserskill\n      name: '@wxg-prc-cpg/browser-skill-dsh-plugin'\n",
+      'lib/index.mjs': 'export function apply() {}\n',
+    },
+  );
+  await writePkg(
+    '@anysearch/anysearch-dsh',
+    { name: '@anysearch/anysearch-dsh', main: 'lib/index.js', exports: { '.': { default: './lib/index.js' } }, dsh: { bundle: { patch: './cordis.patch.yml' } } },
+    {
+      'cordis.patch.yml': "- id: web\n  config:\n    searchProvider: anysearch\n    fetchProvider: anysearch\n\n- insert:\n    - id: web-search-anysearch\n      name: '@anysearch/anysearch-dsh'\n      config:\n        apiKeyEnv: ANYSEARCH_API_KEY\n",
+      'lib/index.js': 'export function apply() {}\n',
+    },
+  );
+
+  const res = await buildDshLlmOverlay({ dataDir, dshHome });
+  assert.ok(res.overlayPath);
+  const rows = yaml.load(await readFile(res.overlayPath, 'utf8'));
+  const inserted = rows
+    .filter((row) => Array.isArray(row.insert))
+    .flatMap((row) => row.insert);
+  const insertedById = new Map(inserted.map((row) => [row.id, row]));
+  const overrideById = new Map(rows.filter((row) => row.id).map((row) => [row.id, row]));
+
+  assert.deepEqual(overrideById.get('web').config, { searchProvider: 'anysearch', fetchProvider: 'anysearch' });
+  assert.equal(insertedById.get('web-search-anysearch').config.apiKeyEnv, 'ANYSEARCH_API_KEY');
+  assert.ok(insertedById.get('web-search-anysearch').name.startsWith('file:'));
+  assert.ok(insertedById.get('browserskill').name.endsWith('browser-skill-dsh-plugin/lib/index.mjs'));
+  assert.ok(insertedById.get('dsh-hashline-edit').name.endsWith('dsh-hashline-edit/lib/index.js'));
+  assert.equal(insertedById.get('dsh-hashline-edit').config.read, true);
+  assert.equal(insertedById.get('dsh-hashline-edit').config.applyPatch, false);
+  assert.equal(insertedById.get('dsh-hashline-edit').config.edit, true);
+  assert.equal(insertedById.get('dsh-hashline-edit').config.rg, true);
+  assert.ok(insertedById.get('compaction-spine').name.endsWith('dsh-live-compact/shell.js'));
+  assert.equal(insertedById.get('compaction-spine').config.thresholdRatio, 0.68);
+  assert.equal(insertedById.get('timeline-experimental').name, '@deepseek-ai/dsh-timeline');
+  assert.equal(overrideById.get('agent-team').config.maxTasks, 1024);
+  assert.equal(overrideById.get('subagent').config.maxDepth, 2);
+});
+
 test('dsh-overlay: LLM overlay returns the empty result when no sibling rows exist', async () => {
   const root = await makeTempDir('beautify-llm-overlay-empty-');
   const res = await buildDshLlmOverlay({

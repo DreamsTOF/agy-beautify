@@ -26216,7 +26216,7 @@ function resolveDshTargetProfile(args) {
 var TARGET_AGENT_ROW_IDS = /* @__PURE__ */ new Set(["agent-default-model", "agent-preset-registry"]);
 function resolveSiblingBundleEntry(dshHome, profile, bundle) {
   const pkgDir = path.join(dshHome, "profiles", profile, "node_modules", ...bundle.split("/"));
-  const candidates = [path.join(pkgDir, "index.js"), path.join(pkgDir, "lib", "index.js")];
+  const candidates = [];
   try {
     const pkgPath = path.join(pkgDir, "package.json");
     if (existsSync(pkgPath)) {
@@ -26224,16 +26224,54 @@ function resolveSiblingBundleEntry(dshHome, profile, bundle) {
       const exportsField = pkg.exports;
       const dotExport = typeof exportsField === "string" ? exportsField : exportsField && typeof exportsField === "object" && !Array.isArray(exportsField) ? exportsField["."] : void 0;
       const rootExport = typeof dotExport === "string" ? dotExport : dotExport && typeof dotExport === "object" && !Array.isArray(dotExport) ? dotExport.default : void 0;
-      for (const rel of [pkg.main, rootExport]) {
+      for (const rel of [rootExport, pkg.main]) {
         if (typeof rel === "string" && rel.trim()) candidates.push(path.resolve(pkgDir, rel.trim()));
       }
     }
   } catch {
   }
+  candidates.push(path.join(pkgDir, "index.js"), path.join(pkgDir, "lib", "index.js"));
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
   return "";
+}
+var AGENT_PLUGIN_BUNDLES = [
+  "@anysearch/anysearch-dsh",
+  "@wxg-prc-cpg/browser-skill-dsh-plugin",
+  "dsh-hashline-edit",
+  "dsh-live-compact"
+];
+var SHIPPED_AGENT_BUNDLES = {
+  "@deepseek-ai/dsh-timeline": [{ insert: [{ id: "timeline-experimental", name: "@deepseek-ai/dsh-timeline" }] }]
+};
+var DESKTOP_AGENT_ROW_OVERRIDES = ["agent-team", "subagent"];
+async function readBundlePatchRows(dshHome, profile, bundle) {
+  const dir = path.join(dshHome, "profiles", profile, "node_modules", ...bundle.split("/"));
+  try {
+    const pkgPath = path.join(dir, "package.json");
+    if (!existsSync(pkgPath)) return [];
+    const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
+    const patchField = pkg?.dsh?.bundle?.patch;
+    const patchFiles = (Array.isArray(patchField) ? patchField : [patchField]).filter(
+      (file2) => typeof file2 === "string" && file2.trim().length > 0
+    );
+    const out = [];
+    for (const file2 of patchFiles) {
+      const patchPath = path.resolve(dir, file2);
+      if (!existsSync(patchPath)) continue;
+      const parsed = js_yaml_default.load(await readFile(patchPath, "utf8"), { schema: DSH_YAML_SCHEMA });
+      if (!Array.isArray(parsed)) continue;
+      for (const entry of parsed) {
+        if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          out.push(entry);
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 async function buildDshLlmOverlay(options) {
   const dshHome = path.resolve(
@@ -26245,6 +26283,7 @@ async function buildDshLlmOverlay(options) {
   let hasPiAi = false;
   const latestOtherRows = /* @__PURE__ */ new Map();
   const agentRows = /* @__PURE__ */ new Map();
+  const desktopRows = /* @__PURE__ */ new Map();
   const profileBundles = /* @__PURE__ */ new Map();
   const presetProfiles = /* @__PURE__ */ new Set();
   const sourceProfiles = [];
@@ -26283,6 +26322,12 @@ async function buildDshLlmOverlay(options) {
       if (!rawRow || typeof rawRow !== "object") continue;
       const row = rawRow;
       const id = typeof row.id === "string" ? row.id : "";
+      if (profile === "desktop" && id) {
+        desktopRows.set(id, {
+          ...row,
+          ...row.config !== void 0 ? { config: stripJsMarkers(row.config) } : {}
+        });
+      }
       if (TARGET_AGENT_ROW_IDS.has(id)) {
         const cleanedAgentConfig = stripJsMarkers(row.config);
         if (cleanedAgentConfig && typeof cleanedAgentConfig === "object" && !Array.isArray(cleanedAgentConfig) && Object.keys(cleanedAgentConfig).length > 0) {
@@ -26409,6 +26454,82 @@ async function buildDshLlmOverlay(options) {
         `[agy-beautify] Failed to prepare DSH preset bridge: ${error62 instanceof Error ? error62.message : String(error62)}
 `
       );
+    }
+  }
+  if (isAcpTarget && profileBundles.has("desktop")) {
+    const desktopBundleList = profileBundles.get("desktop") ?? [];
+    const resolveDesktopName = (name) => {
+      const trimmed = name.trim();
+      if (!trimmed || trimmed.startsWith("file:")) return trimmed;
+      const entry = resolveSiblingBundleEntry(dshHome, "desktop", trimmed);
+      return entry ? pathToFileURL(entry).href : trimmed;
+    };
+    const configOf = (value) => {
+      const cleaned = stripJsMarkers(value);
+      if (cleaned && typeof cleaned === "object" && !Array.isArray(cleaned) && Object.keys(cleaned).length > 0) {
+        return cleaned;
+      }
+      return void 0;
+    };
+    const mergedConfig = (baseConfig, desktopRow) => configOf(desktopRow?.config) ?? configOf(baseConfig);
+    const mergedDisabled = (baseDisabled, desktopRow) => {
+      if (typeof desktopRow?.disabled === "boolean") return desktopRow.disabled;
+      if (typeof baseDisabled === "boolean") return baseDisabled;
+      return void 0;
+    };
+    const pushRowOverride = (entry) => {
+      const id = typeof entry.id === "string" ? entry.id : "";
+      if (!id) return;
+      const desktopRow = desktopRows.get(id);
+      const out = { id };
+      const disabled = mergedDisabled(entry.disabled, desktopRow);
+      if (disabled !== void 0) out.disabled = disabled;
+      const config2 = mergedConfig(entry.config, desktopRow);
+      if (config2) out.config = config2;
+      outputRows.push(out);
+    };
+    const pushInsertRow = (row) => {
+      const id = typeof row.id === "string" ? row.id : "";
+      if (!id) return;
+      const desktopRow = desktopRows.get(id);
+      const rawName = String(desktopRow?.name ?? row.name ?? id);
+      const out = { id, name: resolveDesktopName(rawName) };
+      const config2 = mergedConfig(row.config, desktopRow);
+      if (config2) out.config = config2;
+      const disabled = mergedDisabled(row.disabled, desktopRow);
+      if (disabled !== void 0) out.disabled = disabled;
+      outputRows.push({ insert: [out] });
+    };
+    for (const bundle of AGENT_PLUGIN_BUNDLES) {
+      if (!desktopBundleList.includes(bundle)) continue;
+      for (const entry of await readBundlePatchRows(dshHome, "desktop", bundle)) {
+        const insertList = Array.isArray(entry.insert) ? entry.insert : null;
+        if (insertList) {
+          for (const row of insertList) {
+            if (row && typeof row === "object" && !Array.isArray(row)) {
+              pushInsertRow(row);
+            }
+          }
+        } else if (typeof entry.id === "string" && entry.id) {
+          pushRowOverride(entry);
+        }
+      }
+    }
+    for (const shippedBundle of Object.keys(SHIPPED_AGENT_BUNDLES)) {
+      if (!desktopBundleList.includes(shippedBundle)) continue;
+      for (const entry of SHIPPED_AGENT_BUNDLES[shippedBundle]) {
+        const insertList = Array.isArray(entry.insert) ? entry.insert : null;
+        if (!insertList) continue;
+        for (const row of insertList) {
+          if (row && typeof row === "object" && !Array.isArray(row)) {
+            pushInsertRow(row);
+          }
+        }
+      }
+    }
+    for (const rowId of DESKTOP_AGENT_ROW_OVERRIDES) {
+      const desktopRow = desktopRows.get(rowId);
+      if (desktopRow) pushRowOverride(desktopRow);
     }
   }
   if (outputRows.length === 0) {

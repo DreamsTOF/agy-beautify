@@ -189,7 +189,7 @@ const TARGET_AGENT_ROW_IDS = new Set(['agent-default-model', 'agent-preset-regis
 
 function resolveSiblingBundleEntry(dshHome: string, profile: string, bundle: string): string {
   const pkgDir = path.join(dshHome, 'profiles', profile, 'node_modules', ...bundle.split('/'));
-  const candidates = [path.join(pkgDir, 'index.js'), path.join(pkgDir, 'lib', 'index.js')];
+  const candidates: string[] = [];
   try {
     const pkgPath = path.join(pkgDir, 'package.json');
     if (existsSync(pkgPath)) {
@@ -207,15 +207,64 @@ function resolveSiblingBundleEntry(dshHome: string, profile: string, bundle: str
           : dotExport && typeof dotExport === 'object' && !Array.isArray(dotExport)
             ? (dotExport as Record<string, unknown>).default
             : undefined;
-      for (const rel of [pkg.main, rootExport]) {
+      for (const rel of [rootExport, pkg.main]) {
         if (typeof rel === 'string' && rel.trim()) candidates.push(path.resolve(pkgDir, rel.trim()));
       }
     }
   } catch {}
+  candidates.push(path.join(pkgDir, 'index.js'), path.join(pkgDir, 'lib', 'index.js'));
   for (const candidate of candidates) {
     if (existsSync(candidate)) return candidate;
   }
   return '';
+}
+
+// Desktop bundles whose host half injects agent tools, skills or compaction behaviour.
+// UI-only/remote bundles (sidebar, notify, remote, genui, rewind, market, mobile) stay out.
+const AGENT_PLUGIN_BUNDLES = [
+  '@anysearch/anysearch-dsh',
+  '@wxg-prc-cpg/browser-skill-dsh-plugin',
+  'dsh-hashline-edit',
+  'dsh-live-compact',
+] as const;
+
+// Shipped (in-install) bundles that are not listed under ~/.dsh/profiles/*/node_modules.
+const SHIPPED_AGENT_BUNDLES: Record<string, Record<string, unknown>[]> = {
+  '@deepseek-ai/dsh-timeline': [{ insert: [{ id: 'timeline-experimental', name: '@deepseek-ai/dsh-timeline' }] }],
+};
+
+const DESKTOP_AGENT_ROW_OVERRIDES = ['agent-team', 'subagent'] as const;
+
+async function readBundlePatchRows(
+  dshHome: string,
+  profile: string,
+  bundle: string,
+): Promise<Record<string, unknown>[]> {
+  const dir = path.join(dshHome, 'profiles', profile, 'node_modules', ...bundle.split('/'));
+  try {
+    const pkgPath = path.join(dir, 'package.json');
+    if (!existsSync(pkgPath)) return [];
+    const pkg = JSON.parse(await readFile(pkgPath, 'utf8')) as { dsh?: { bundle?: { patch?: unknown } } };
+    const patchField = pkg?.dsh?.bundle?.patch;
+    const patchFiles = (Array.isArray(patchField) ? patchField : [patchField]).filter(
+      (file): file is string => typeof file === 'string' && file.trim().length > 0,
+    );
+    const out: Record<string, unknown>[] = [];
+    for (const file of patchFiles) {
+      const patchPath = path.resolve(dir, file);
+      if (!existsSync(patchPath)) continue;
+      const parsed = yaml.load(await readFile(patchPath, 'utf8'), { schema: DSH_YAML_SCHEMA });
+      if (!Array.isArray(parsed)) continue;
+      for (const entry of parsed) {
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+          out.push(entry as Record<string, unknown>);
+        }
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 export async function buildDshLlmOverlay(options: {
@@ -237,6 +286,7 @@ export async function buildDshLlmOverlay(options: {
 
   const latestOtherRows = new Map<string, Record<string, unknown>>();
   const agentRows = new Map<string, Record<string, unknown>>();
+  const desktopRows = new Map<string, Record<string, unknown>>();
   const profileBundles = new Map<string, string[]>();
   const presetProfiles = new Set<string>();
   const sourceProfiles: string[] = [];
@@ -282,6 +332,12 @@ export async function buildDshLlmOverlay(options: {
       if (!rawRow || typeof rawRow !== 'object') continue;
       const row = rawRow as Record<string, unknown>;
       const id = typeof row.id === 'string' ? row.id : '';
+      if (profile === 'desktop' && id) {
+        desktopRows.set(id, {
+          ...row,
+          ...(row.config !== undefined ? { config: stripJsMarkers(row.config) } : {}),
+        });
+      }
       if (TARGET_AGENT_ROW_IDS.has(id)) {
         const cleanedAgentConfig = stripJsMarkers(row.config);
         if (
@@ -446,6 +502,92 @@ export async function buildDshLlmOverlay(options: {
           error instanceof Error ? error.message : String(error)
         }\n`,
       );
+    }
+  }
+
+  if (isAcpTarget && profileBundles.has('desktop')) {
+    const desktopBundleList = profileBundles.get('desktop') ?? [];
+    const resolveDesktopName = (name: string): string => {
+      const trimmed = name.trim();
+      if (!trimmed || trimmed.startsWith('file:')) return trimmed;
+      const entry = resolveSiblingBundleEntry(dshHome, 'desktop', trimmed);
+      return entry ? pathToFileURL(entry).href : trimmed;
+    };
+    const configOf = (value: unknown): Record<string, unknown> | undefined => {
+      const cleaned = stripJsMarkers(value);
+      if (
+        cleaned &&
+        typeof cleaned === 'object' &&
+        !Array.isArray(cleaned) &&
+        Object.keys(cleaned as Record<string, unknown>).length > 0
+      ) {
+        return cleaned as Record<string, unknown>;
+      }
+      return undefined;
+    };
+    const mergedConfig = (baseConfig: unknown, desktopRow: Record<string, unknown> | undefined) =>
+      configOf(desktopRow?.config) ?? configOf(baseConfig);
+    const mergedDisabled = (baseDisabled: unknown, desktopRow: Record<string, unknown> | undefined) => {
+      if (typeof desktopRow?.disabled === 'boolean') return desktopRow.disabled;
+      if (typeof baseDisabled === 'boolean') return baseDisabled;
+      return undefined;
+    };
+    const pushRowOverride = (entry: Record<string, unknown>) => {
+      const id = typeof entry.id === 'string' ? entry.id : '';
+      if (!id) return;
+      const desktopRow = desktopRows.get(id);
+      const out: Record<string, unknown> = { id };
+      const disabled = mergedDisabled(entry.disabled, desktopRow);
+      if (disabled !== undefined) out.disabled = disabled;
+      const config = mergedConfig(entry.config, desktopRow);
+      if (config) out.config = config;
+      outputRows.push(out);
+    };
+    const pushInsertRow = (row: Record<string, unknown>) => {
+      const id = typeof row.id === 'string' ? row.id : '';
+      if (!id) return;
+      const desktopRow = desktopRows.get(id);
+      const rawName = String(desktopRow?.name ?? row.name ?? id);
+      const out: Record<string, unknown> = { id, name: resolveDesktopName(rawName) };
+      const config = mergedConfig(row.config, desktopRow);
+      if (config) out.config = config;
+      const disabled = mergedDisabled(row.disabled, desktopRow);
+      if (disabled !== undefined) out.disabled = disabled;
+      outputRows.push({ insert: [out] });
+    };
+
+    for (const bundle of AGENT_PLUGIN_BUNDLES) {
+      if (!desktopBundleList.includes(bundle)) continue;
+      for (const entry of await readBundlePatchRows(dshHome, 'desktop', bundle)) {
+        const insertList = Array.isArray(entry.insert) ? entry.insert : null;
+        if (insertList) {
+          for (const row of insertList) {
+            if (row && typeof row === 'object' && !Array.isArray(row)) {
+              pushInsertRow(row as Record<string, unknown>);
+            }
+          }
+        } else if (typeof entry.id === 'string' && entry.id) {
+          pushRowOverride(entry);
+        }
+      }
+    }
+
+    for (const shippedBundle of Object.keys(SHIPPED_AGENT_BUNDLES)) {
+      if (!desktopBundleList.includes(shippedBundle)) continue;
+      for (const entry of SHIPPED_AGENT_BUNDLES[shippedBundle]) {
+        const insertList = Array.isArray(entry.insert) ? entry.insert : null;
+        if (!insertList) continue;
+        for (const row of insertList) {
+          if (row && typeof row === 'object' && !Array.isArray(row)) {
+            pushInsertRow(row as Record<string, unknown>);
+          }
+        }
+      }
+    }
+
+    for (const rowId of DESKTOP_AGENT_ROW_OVERRIDES) {
+      const desktopRow = desktopRows.get(rowId);
+      if (desktopRow) pushRowOverride(desktopRow);
     }
   }
 
