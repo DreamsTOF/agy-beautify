@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanPluginConflicts } from './conflict_detector.mjs';
-import { buildTaskMonitorSnapshot, compareConversationBenchmarks, createExtSubagentManager, parseMainModelLabel, resolveBackendForProvider } from './ext_subagent.mjs';
+import { buildTaskMonitorSnapshot, compareConversationBenchmarks, createExtSubagentManager, maxPermissionMode, parseMainModelLabel, resolveBackendForProvider, sanitizePermissionMode } from './ext_subagent.mjs';
 import { createImBridgeManager } from './im_bridge.mjs';
 import { startBeautifyInjector } from './injector.mjs';
 import { ensureLoopbackNoProxy, loopbackFetch } from './loopback_fetch.mjs';
@@ -2395,7 +2395,11 @@ if (isMain) {
 
     app.api('/api/ext-subagent/insert-recipe', async data => {
       const { convId, strict } = resolveLiveConv(data?.conversationId || '');
-      const perm = typeof data?.permissionMode === 'string' ? data.permissionMode : 'read-only';
+      // One-click recipes may request a mode, but must never downgrade the user's
+      // configured ceiling (research/debug roles already stay read-only via role presets).
+      const currentPerm = sanitizePermissionMode(settingsStore.read().extSubagentPermissionMode, 'read-only');
+      const requestedPerm = sanitizePermissionMode(data?.permissionMode, 'read-only');
+      const perm = maxPermissionMode(currentPerm, requestedPerm);
       const orch = typeof data?.orchestrationMode === 'string' ? data.orchestrationMode : 'balanced';
       const next = settingsStore.update({
         extSubagentEnabled: true,

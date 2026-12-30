@@ -3700,7 +3700,7 @@ document.getElementById('btnExtPing')?.addEventListener('click', async () => {
   if (btn) btn.disabled = true;
   if (msg) {
     msg.dataset.busy = '1';
-    msg.textContent = '正在执行当前子代理引擎只读连通测试 (Ping -> PONG)...';
+    msg.textContent = '正在执行当前子代理引擎连通测试 (Ping -> PONG)...';
   }
   try {
     const res = await post('/api/ext-subagent/ping', { conversationId: getExtConvId() });
@@ -3861,7 +3861,7 @@ for (const rbtn of document.querySelectorAll('[data-side-recipe]')) {
     const rec = SIDE_DSH_RECIPES[rbtn.dataset.sideRecipe];
     if (!rec) return;
     const msg = document.getElementById('dshRecipeMsg');
-    if (msg) msg.textContent = '正在切好权限并填入对话框...';
+    if (msg) msg.textContent = '正在准备模板并填入对话框...';
     const res = await post('/api/ext-subagent/insert-recipe', {
       conversationId: getExtConvId(),
       permissionMode: rec.perm,

@@ -283,6 +283,13 @@ export function capPermissionMode(requested, ceiling) {
   return PERMISSION_RANK[req] <= PERMISSION_RANK[ceil] ? req : ceil;
 }
 
+/** Return the more permissive of two modes, used when an action may raise but never lower the ceiling. */
+export function maxPermissionMode(a, b) {
+  const left = sanitizePermissionMode(a, 'read-only');
+  const right = sanitizePermissionMode(b, 'read-only');
+  return PERMISSION_RANK[right] > PERMISSION_RANK[left] ? right : left;
+}
+
 export function sanitizeAuthMode(raw, fallback = 'desktop-models') {
   const s = String(raw || '').trim();
   if (['desktop-models', 'auto', 'deepseek-account', 'deepseek-official'].includes(s)) return s;
@@ -3614,7 +3621,9 @@ export function createExtSubagentManager({
     const res = await runTask({
       task: 'Reply with ONLY the single word PONG and do not call any tools.',
       role: '连通性测试',
-      permissionMode: 'read-only',
+      // Ping is only a connectivity probe; it must mirror the user's configured
+      // ceiling instead of hardcoding read-only and making the panel look locked down.
+      permissionMode: readExtSubagentState(statePath).permissionMode,
       provider,
       model,
       modelKey,

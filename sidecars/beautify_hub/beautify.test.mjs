@@ -30,6 +30,7 @@ import {
   isExtSubagentEffective,
   isRiskOrRateLimitError,
   makeStickySessionKey,
+  maxPermissionMode,
   MAX_FANOUT_TASKS,
   MCP_SAFE_SYNC_WAIT_MS,
   mutateExtSubagentState,
@@ -4512,10 +4513,14 @@ test('Scheme A multi-backend: OpenAI Responses API wire protocol, usage cache me
       backend: 'openai-api',
       dshProvider: 'api-openai-resp',
       dshModel: 'gpt-5.4',
+      permissionMode: 'danger-full-access',
     });
 
     const pingRes = await mgr.ping({ modelKey: 'api-openai-resp::gpt-5.4' });
     assert.equal(pingRes.ok, true, pingRes.error);
+    // Ping must inherit the configured permission ceiling instead of hardcoding read-only.
+    const pingJob = mgr.getSnapshot().recentJobs.find(j => j.isPing);
+    assert.equal(pingJob?.permissionMode, 'danger-full-access');
     assert.equal(lastResponsesPayload.store, false);
     assert.equal(lastResponsesPayload.stream, true);
     assert.equal(lastResponsesPayload.input[0].role, 'developer');
@@ -4541,6 +4546,14 @@ test('Scheme A multi-backend: OpenAI Responses API wire protocol, usage cache me
     await new Promise(r => mockOpenAi.close(() => r()));
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('maxPermissionMode raises or keeps permission and never downgrades the configured ceiling', () => {
+  assert.equal(maxPermissionMode('danger-full-access', 'read-only'), 'danger-full-access');
+  assert.equal(maxPermissionMode('danger-full-access', 'workspace-write'), 'danger-full-access');
+  assert.equal(maxPermissionMode('read-only', 'workspace-write'), 'workspace-write');
+  assert.equal(maxPermissionMode('workspace-write', 'read-only'), 'workspace-write');
+  assert.equal(maxPermissionMode('', 'read-only'), 'read-only');
 });
 
 test('office preview selectors stay compatible when autoChinese translates File Viewer & breadcrumbs aria-labels', () => {
