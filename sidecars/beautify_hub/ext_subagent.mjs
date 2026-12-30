@@ -794,6 +794,41 @@ export function splitCordisPatchEntries(yamlText) {
   return entries;
 }
 
+/**
+ * Read the active DSH Desktop profile defaults so headless subagents inherit
+ * the exact same model, reasoning effort, preset and tool surface.
+ */
+export function readDesktopProfileDefaults(dshHome = process.env.DSH_HOME || join(homedir(), '.dsh')) {
+  const desktopDir = join(dshHome, 'profiles', 'desktop');
+  const patchPath = join(desktopDir, 'cordis.patch.yml');
+  const pkgPath = join(desktopDir, 'package.json');
+  const result = { provider: '', model: '', reasoningEffort: '', selectedDefault: '', bundles: [] };
+  try {
+    if (existsSync(pkgPath)) {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+      result.bundles = Array.isArray(pkg?.dsh?.profile?.bundles) ? pkg.dsh.profile.bundles : [];
+    }
+  } catch {}
+  try {
+    if (existsSync(patchPath)) {
+      for (const entry of splitCordisPatchEntries(readFileSync(patchPath, 'utf8'))) {
+        if (entry.id === 'agent-default-model') {
+          const p = entry.lines.find(l => /^\s*provider:\s*/.test(l));
+          const m = entry.lines.find(l => /^\s*model:\s*/.test(l));
+          const e = entry.lines.find(l => /^\s*reasoningEffort:\s*/.test(l));
+          result.provider = String(p || '').replace(/^\s*provider:\s*/, '').replace(/['"]/g, '').trim();
+          result.model = String(m || '').replace(/^\s*model:\s*/, '').replace(/['"]/g, '').trim();
+          result.reasoningEffort = String(e || '').replace(/^\s*reasoningEffort:\s*/, '').replace(/['"]/g, '').trim();
+        } else if (entry.id === 'agent-preset-registry') {
+          const sel = entry.lines.find(l => /^\s*selectedDefault:\s*/.test(l));
+          result.selectedDefault = String(sel || '').replace(/^\s*selectedDefault:\s*/, '').replace(/['"]/g, '').trim();
+        }
+      }
+    }
+  } catch {}
+  return result;
+}
+
 const nativeAsarModelsCache = new Map();
 
 /**
@@ -1559,6 +1594,7 @@ export function buildDshOverlayYaml({
   hasAccountHint = true,
   dshHome = process.env.DSH_HOME || join(homedir(), '.dsh'),
   platform = process.platform,
+  defaults = null,
 } = {}) {
   const safeModel = sanitizeDshIdentifier(model, 'deepseek-flash');
   const effProvider = sanitizeDshProvider(provider, '')
@@ -1618,13 +1654,39 @@ export function buildDshOverlayYaml({
 
   lines.push(
     '- id: agent-default-model',
+    '  name: "@deepseek-ai/dsh-agent-default-model"',
     '  config:',
     `    provider: ${effProvider}`,
     `    model: ${safeModel}`,
   );
+  const defaultEffort = defaults?.reasoningEffort || '';
+  if (defaultEffort && /^[a-z]+$/i.test(defaultEffort)) lines.push(`    reasoningEffort: ${defaultEffort}`);
+  const selectedPreset = String(defaults?.selectedDefault || '').trim();
+  if (selectedPreset && /^[a-zA-Z0-9._-]+$/.test(selectedPreset)) {
+    lines.push('- id: agent-preset-registry');
+    lines.push('  name: "@deepseek-ai/dsh-agent-preset-registry"');
+    lines.push('  config:');
+    lines.push(`    selectedDefault: ${selectedPreset}`);
+  }
+  const presetBundle = (defaults?.bundles || []).find(b => /compact-batching|ptc/i.test(b));
+  if (presetBundle) {
+    const entryCandidates = [
+      join(dshHome, 'profiles', 'desktop', 'node_modules', presetBundle, 'index.js'),
+      join(dshHome, 'profiles', 'desktop', 'node_modules', presetBundle, 'lib', 'index.js'),
+    ];
+    const entry = entryCandidates.find(p => existsSync(p));
+    if (entry) {
+      lines.push('- insert:');
+      lines.push(`    - id: ${JSON.stringify(presetBundle)}`);
+      lines.push(`      name: ${JSON.stringify(pathToFileURL(entry).href)}`);
+    }
+  }
+  lines.push('- id: ptc-runtime');
+  lines.push('  config:');
+  lines.push('    timeoutMs: 2147483647');
+  lines.push('    maxTimeoutMs: 2147483647');
   return lines.join('\n') + '\n';
 }
-
 export function ensureDshOverlayFile(configDir, opts) {
   const dir = getExtSubagentDir(configDir);
   mkdirSync(dir, { recursive: true });
@@ -2378,6 +2440,7 @@ export function createExtSubagentManager({
           hasAccountHint: detected.hasAccountHint,
           dshHome: detected.dshHome,
           platform: process.platform,
+          defaults: readDesktopProfileDefaults(detected.dshHome),
         });
         if (savedKey && effProvider === 'deepseek-official') {
           envOverrides.DEEPSEEK_API_KEY = savedKey;

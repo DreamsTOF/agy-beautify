@@ -55,7 +55,9 @@ if (Test-Path -LiteralPath $Target) {
     Write-Host '[AGY Beautify] Removing existing install (-Force)...' -ForegroundColor Yellow
     Remove-Item -LiteralPath $Target -Recurse -Force
   } else {
-    $backup = $Target + '.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss')
+    $backupRoot = Join-Path (Split-Path -Parent $parent) 'agy-beautify-backups'
+    if (-not (Test-Path -LiteralPath $backupRoot)) { New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null }
+    $backup = Join-Path $backupRoot ('agy-beautify.bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
     Write-Host "[AGY Beautify] Backing up existing install -> $backup" -ForegroundColor Yellow
     Move-Item -LiteralPath $Target -Destination $backup
   }
@@ -78,6 +80,20 @@ try {
         Copy-Item -LiteralPath (Join-Path $resolved 'agy-beautify') -Destination $Target -Recurse -Force
         $installed = $true
       }
+
+# Migrate any legacy backups that were accidentally placed inside the plugins folder
+# (Antigravity scans every subfolder of plugins\ as a separate plugin!).
+$legacyBackups = Get-ChildItem -LiteralPath $parent -Directory -Filter 'agy-beautify.bak-*' -ErrorAction SilentlyContinue
+foreach ($lb in $legacyBackups) {
+  $migrateRoot = Join-Path (Split-Path -Parent $parent) 'agy-beautify-backups'
+  if (-not (Test-Path -LiteralPath $migrateRoot)) { New-Item -ItemType Directory -Path $migrateRoot -Force | Out-Null }
+  try {
+    Move-Item -LiteralPath $lb.FullName -Destination (Join-Path $migrateRoot $lb.Name) -Force -ErrorAction Stop
+    Write-Host "[AGY Beautify] Moved legacy backup out of plugins/ -> $migrateRoot\$($lb.Name)" -ForegroundColor Yellow
+  } catch {
+    Write-Host "[AGY Beautify] Note: could not move legacy backup $($lb.Name) (restart Antigravity and move it out of plugins\)." -ForegroundColor Yellow
+  }
+}
     } elseif ($resolved -match '\.zip$') {
       $extract = Join-Path $tmp 'zip'
       New-Item -ItemType Directory -Path $extract -Force | Out-Null

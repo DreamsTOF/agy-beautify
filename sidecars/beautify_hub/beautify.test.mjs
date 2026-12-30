@@ -5887,7 +5887,7 @@ test('Thought fragments & durable translation cache align with DSH behavior', as
 });
 
 test('Fragment assembly & runtime bundle guard DSH-aligned streaming behavior', async () => {
-  const { assembleThoughtFragments } = await import('./thought_fragments.mjs');
+  const { assembleThoughtFragments, reasoningFragments } = await import('./thought_fragments.mjs');
   const { buildRuntimeBundle } = await import('./injector.mjs');
 
   // Own entry wins; fallback preview fills missing own entries while pending
@@ -5924,14 +5924,78 @@ test('Fragment assembly & runtime bundle guard DSH-aligned streaming behavior', 
   assert.equal(tailPreview.translated, '已完成段落。\n\nStill streaming tail');
   assert.equal(tailPreview.pending, false);
   const tailOnly = assembleThoughtFragments('Still streaming tail', false, 4000, () => ({}), { includeTail: false });
-  assert.equal(tailOnly.translated, 'Still streaming tail');
-  assert.equal(tailOnly.pending, true);
+  assert.equal(tailOnly.pending, false);
 
   // Runtime bundle compiles with the fragment helpers wired in
+  // Sentence-level streaming fragments: single-paragraph CoT translates incrementally
+  const singlePara = 'Initial framing leans toward a generic, overly polite greeting here. Abandoning that approach for something more grounded now. Selecting a sentiment';
+  const fr = reasoningFragments(singlePara, true, 4000, { streamTail: true });
+  assert.ok(fr.length >= 2);
+  assert.equal(fr[0].complete, true);
+  assert.match(fr[0].text, /Initial framing leans/);
+  assert.equal(fr[fr.length - 1].complete, false);
+  assert.equal(fr.map(f => f.text + f.suffix).join(''), singlePara);
+
+  // Mid-sentence / abbreviations do not split prematurely
+  const abbr = 'For example e.g. this stays whole and version 1.2.3 too. Next sentence follows here. Open tail';
+  const abbrFr = reasoningFragments(abbr, true, 4000, { streamTail: true, minSentenceChars: 40 });
+  assert.equal(abbrFr.map(f => f.text + f.suffix).join(''), abbr);
+  assert.equal(abbrFr[0].complete, true);
+  assert.ok(!abbrFr.some(f => f.complete && /e\.g\.$/.test(f.text)));
+
+  // Property test: 2000 random inputs never lose a character and never split surrogate pairs
+  let seed = 777;
+  const rnd = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  const vocab = ['alpha beta', 'e.g. x', 'v1.2.3', '中文😀🎉', '。', '. ', '!?', '\n', '\n\n', ' ', '。 '];
+  for (let i = 0; i < 2000; i++) {
+    let s = '';
+    const len = Math.floor(rnd() * 30) + 1;
+    for (let j = 0; j < len; j++) s += vocab[Math.floor(rnd() * vocab.length)];
+    const out = reasoningFragments(s, rnd() < 0.5, 64 + Math.floor(rnd() * 300), { streamTail: true, minSentenceChars: 40 });
+    assert.equal(out.map(f => f.text + f.suffix).join(''), s);
+  }
+
+  // Single-flight scheduler survives rapid overlapping updates + transient failures
+  const { ThoughtFragmentScheduler } = await import('./thought_fragments.mjs');
+  let peak = 0, active = 0;
+  let sched;
+  sched = new ThoughtFragmentScheduler({
+    reasoningFragments,
+    concurrency: 3,
+    translate: async text => {
+      active++; peak = Math.max(peak, active);
+      await new Promise(r => setTimeout(r, 8));
+      active--;
+      return { ok: true, translated: '[T]' + text, engine: 'machine', route: 'bing', skipped: false };
+    },
+    onUpdate: () => {},
+  });
+  const s1 = 'First sentence chunk of the reasoning chain has enough words to seal here.';
+  const s2 = s1 + ' Second sentence chunk of the reasoning chain also has enough words.';
+  sched.update({ text: s1, isFinal: false, mode: 'm' });
+  sched.update({ text: s2, isFinal: false, mode: 'm' });
+  const finalFull = s2 + ' Final tail.';
+  await sched.update({ text: finalFull, isFinal: true, mode: 'm' });
+  assert.ok(peak <= 3);
+  const sState = sched.getState();
+  assert.equal(sState.pending, false);
+  assert.equal(sState.translated.split('[T]').join(''), finalFull);
+  sched.dispose();
+
+  // Installers never place .bak directories inside plugins/ (which Antigravity loads as duplicate plugins)
+  const { readFileSync } = await import('node:fs');
+  const ps1Src = readFileSync(new URL('../../install.ps1', import.meta.url), 'utf8');
+  const shSrc = readFileSync(new URL('../../install.sh', import.meta.url), 'utf8');
+  assert.match(ps1Src, /agy-beautify-backups/);
+  assert.doesNotMatch(ps1Src, /\$Target \+ '\.bak-'/);
+  assert.match(shSrc, /agy-beautify-backups/);
+  assert.doesNotMatch(shSrc, /BACKUP="\$TARGET\.bak-/);
+
   const { code, hash } = buildRuntimeBundle(1, {});
   assert.equal(hash.length, 16);
   assert.match(code, /reasoningFragments/);
   assert.match(code, /assembleThoughtFragments/);
+  assert.match(code, /ThoughtFragmentScheduler/);
   assert.doesNotThrow(() => new Function(code));
 });
 

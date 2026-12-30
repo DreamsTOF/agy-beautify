@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { ZH_ATTR_PATTERNS, ZH_EXACT, ZH_PATTERNS } from './i18n_dict.mjs';
-import { reasoningFragments, assembleThoughtFragments as assembleThoughtFragmentsPure } from './thought_fragments.mjs';
+import { reasoningFragments, assembleThoughtFragments as assembleThoughtFragmentsPure, ThoughtFragmentScheduler } from './thought_fragments.mjs';
 import { ensureLoopbackNoProxy, loopbackFetch } from './loopback_fetch.mjs';
 import {
   UI_EN_EXACT,
@@ -509,6 +509,7 @@ function pageInstallBeautifyRuntime(
   applyPluginDomLanguageFn,
   reasoningFragmentsFn,
   assembleThoughtFragmentsFn,
+  ThoughtFragmentSchedulerFn,
 ) {
   if (globalThis.__agyBeautifyRuntime?.owner > owner) return 'superseded';
   if (globalThis.__agyBeautifyRuntime?.owner === owner && globalThis.__agyBeautifyRuntime?.hash === hash) return true;
@@ -10034,6 +10035,7 @@ function pageInstallBeautifyRuntime(
   };
 
   const resetThoughtTrState = () => {
+    if (cardScheduler) { cardScheduler.dispose(); cardScheduler = null; }
     clearThoughtTimers();
     thoughtTrInflight = false;
     thoughtTrReqSeq++;
@@ -10102,135 +10104,81 @@ function pageInstallBeautifyRuntime(
     }
   };
 
-  const assembleThoughtFragments = (text, isFinal, sig, opts = {}) => {
-    const fallbackSig = opts.fallbackSig || '';
-    return assembleThoughtFragmentsFn(text, isFinal, THOUGHT_TR_MAX_CHARS, fragment => ({
-      own: thoughtTrFragCache.get(`${sig}|${fragment}`),
-      fallback: fallbackSig ? thoughtTrFragCache.get(`${fallbackSig}|${fragment}`) : null,
-    }), opts);
-  };
-
-  const translateThoughtFragments = async ({ text, isFinal, mode, force = false, isPreview = false, fallbackSig = '', includeTail = true, onUpdate, shouldStop }) => {
-    const sig = getThoughtTrConfigSig(mode);
-    const fragments = reasoningFragmentsFn(text, !isFinal, THOUGHT_TR_MAX_CHARS);
-    const assemble = () => assembleThoughtFragments(text, isFinal, sig, { previewOnly: isPreview, fallbackSig, includeTail });
-    let assembled = assemble();
-    if (onUpdate) onUpdate(assembled);
-    if (!assembled.pending) return assembled;
-    for (const f of fragments) {
-      if (!f.complete && !includeTail) continue;
-      if (shouldStop && shouldStop()) return assembled;
-      if (!f.text.trim()) continue;
-      const key = `${sig}|${f.text}`;
-      if (!force && thoughtTrFragCache.has(key)) continue;
-      try {
+  // Single-flight fragment scheduler for the live card (DSH-style single boolean lock).
+  let cardScheduler = null;
+  const getCardScheduler = () => {
+    if (cardScheduler) return cardScheduler;
+    cardScheduler = new ThoughtFragmentSchedulerFn({
+      reasoningFragments: reasoningFragmentsFn,
+      concurrency: 3,
+      maxChars: THOUGHT_TR_MAX_CHARS,
+      includeTailWhileRunning: false,
+      translate: async (fragmentText, modeOverride, force) => {
+        const sig = getThoughtTrConfigSig(modeOverride);
         const res = await invokeSidecarAsync({
           action: 'translateThought',
-          text: f.text,
-          force,
-          modeOverride: mode,
+          text: fragmentText,
+          force: Boolean(force),
+          modeOverride,
           targetLang: resolveThoughtTargetLang(),
-        }, 30000);
-        if (shouldStop && shouldStop()) return assembled;
+        }, 12000);
         if (res && res.ok) {
-          putThoughtTrFragCache(key, {
-            ok: true,
-            translated: String(res.translated || ''),
-            engine: String(res.engine || mode),
-            route: String(res.route || ''),
-            fallback: Boolean(res.fallback),
-            fallbackReason: String(res.fallbackReason || ''),
-            skipped: Boolean(res.skipped),
-            error: '',
-            latencyMs: Number(res.latencyMs) || 0,
-          });
-        } else {
-          putThoughtTrFragCache(key, { ok: false, error: String(res?.error || '思考翻译失败') });
-          assembled = assemble();
-          if (onUpdate) onUpdate(assembled);
-          break;
+          return { ok: true, translated: String(res.translated || ''), engine: String(res.engine || modeOverride), route: String(res.route || ''), skipped: Boolean(res.skipped) };
         }
-      } catch (err) {
-        if (shouldStop && shouldStop()) return assembled;
-        putThoughtTrFragCache(key, { ok: false, error: String(err?.message || '思考翻译请求超时') });
-        assembled = assemble();
-        if (onUpdate) onUpdate(assembled);
-        break;
-      }
-      assembled = assemble();
-      if (onUpdate) onUpdate(assembled);
-    }
-    return assembled;
+        throw new Error(String(res?.error || '思考翻译失败'));
+      },
+      onUpdate: assembled => {
+        if (disposed || !cardScheduler) return;
+        const modeOverride = cardScheduler.desired?.mode || 'machine';
+        thoughtTrState = {
+          ...thoughtTrState,
+          ...assembled,
+          key: getThoughtTrConfigSig(modeOverride) + '|' + (cardScheduler.desired?.text || ''),
+          rawText: cardScheduler.desired?.text || '',
+          pending: cardScheduler.pending,
+        };
+        thoughtTrInflight = Boolean(cardScheduler.pending);
+        thoughtSig = '';
+        syncLiveThoughtChain();
+      },
+    });
+    return cardScheduler;
+  };
+
+  // Fragment pool used by native thinking blocks
+  const translateThoughtFragments = async ({ text, isFinal, mode, force = false, onUpdate }) => {
+    const sched = getCardScheduler();
+    // Native panels use isolated mini-schedulers so multiple panels never overwrite each other
+    const mini = new ThoughtFragmentSchedulerFn({
+      reasoningFragments: reasoningFragmentsFn,
+      concurrency: 3,
+      maxChars: THOUGHT_TR_MAX_CHARS,
+      includeTailWhileRunning: isFinal,
+      translate: async (fragmentText) => {
+        const res = await invokeSidecarAsync({ action: 'translateThought', text: fragmentText, force: Boolean(force), modeOverride: mode, targetLang: resolveThoughtTargetLang() }, 12000);
+        if (res && res.ok) return { ok: true, translated: String(res.translated || ''), engine: String(res.engine || mode), route: String(res.route || ''), skipped: Boolean(res.skipped) };
+        throw new Error(String(res?.error || '思考翻译失败'));
+      },
+      onUpdate: assembled => {
+        const key = getThoughtTrConfigSig(mode) + '|' + text;
+        if (onUpdate) onUpdate({ ...assembled, key, rawText: text, pending: mini.pending });
+      },
+    });
+    await mini.update({ text, isFinal, mode });
+    const st = { ...mini.getState(), pending: false };
+    mini.dispose();
+    return st;
   };
 
   const runThoughtTranslationNow = (force = false, modeOverride = '', isPreview = false) => {
     if (disposed) return;
     const text = thoughtTrDesiredText;
-    const baseMode = settings.thoughtTranslateMode || 'off';
-    const effectiveMode = modeOverride || thoughtTrDesiredMode || baseMode;
+    const effectiveMode = modeOverride || thoughtTrDesiredMode || settings.thoughtTranslateMode || 'off';
     if (!text || effectiveMode === 'off') return;
-    if (!force && thoughtTrInflight) return;
-
-    const sig = getThoughtTrConfigSig(effectiveMode);
-    const key = `${sig}|${text}`;
     const isFinal = thoughtTrDesiredFinal !== false;
-    const fallbackSig = effectiveMode === 'ai' && (settings.thoughtTranslateStreamPolicy || 'hybrid') === 'hybrid'
-      ? getThoughtTrConfigSig('machine')
-      : '';
-    const includeTail = isFinal || (settings.thoughtTranslateStreamPolicy || 'hybrid') !== 'hybrid';
-    const mySeq = ++thoughtTrReqSeq;
-    thoughtTrInflight = true;
-    const initial = assembleThoughtFragments(text, isFinal, sig, { previewOnly: isPreview, fallbackSig, includeTail });
-    thoughtTrState = { ...thoughtTrState, ...initial, key, rawText: text };
-    thoughtSig = '';
-    syncLiveThoughtChain();
-
-    translateThoughtFragments({
-      text,
-      isFinal,
-      mode: effectiveMode,
-      force,
-      isPreview,
-      fallbackSig,
-      includeTail,
-      shouldStop: () => disposed || mySeq !== thoughtTrReqSeq,
-      onUpdate: assembled => {
-        if (disposed || mySeq !== thoughtTrReqSeq) return;
-        thoughtTrState = { ...thoughtTrState, ...assembled, key, rawText: text };
-        thoughtSig = '';
-        syncLiveThoughtChain();
-      },
-    }).then(assembled => {
-      if (disposed || mySeq !== thoughtTrReqSeq) return;
-      thoughtTrInflight = false;
-      thoughtTrState = { ...thoughtTrState, ...assembled, key, rawText: text, pending: assembled.pending };
-      thoughtSig = '';
-      syncLiveThoughtChain();
-      // If newer text arrived while in flight, immediately schedule it
-      if (thoughtTrDesiredKey && thoughtTrDesiredKey !== key && (settings.thoughtTranslateMode || 'off') !== 'off') {
-        scheduleThoughtTranslation({ force: false, modeOverride: thoughtTrDesiredMode, isPreview: thoughtTrDesiredMode === 'machine' && (settings.thoughtTranslateMode || 'off') === 'ai' });
-      } else if (thoughtTrPendingPolishKey && thoughtTrPendingPolishKey === `${getThoughtTrConfigSig('ai')}|${thoughtTrDesiredText}` && (settings.thoughtTranslateMode || 'off') === 'ai' && thoughtTrState.engine !== 'ai' && !thoughtTrState.skipped) {
-        // Polish was deferred because a preview request was in flight
-        const polishText = thoughtTrPendingPolishText;
-        thoughtTrPendingPolishKey = '';
-        thoughtTrPendingPolishText = '';
-        if (polishText === thoughtTrDesiredText) {
-          thoughtTrDesiredMode = 'ai';
-          thoughtTrDesiredKey = `${getThoughtTrConfigSig('ai')}|${polishText}`;
-          runThoughtTranslationNow(false, 'ai', false);
-        }
-      }
-    }).catch(err => {
-      if (disposed || mySeq !== thoughtTrReqSeq) return;
-      thoughtTrInflight = false;
-      thoughtTrState = {
-        ...thoughtTrState,
-        pending: false,
-        error: String(err?.message || '思考翻译请求超时'),
-      };
-      thoughtSig = '';
-      syncLiveThoughtChain();
-    });
+    const sched = getCardScheduler();
+    sched.includeTailWhileRunning = false;
+    sched.update({ text, isFinal, mode: effectiveMode, force });
   };
 
   const scheduleThoughtTranslation = ({ force = false, modeOverride = '', isPreview = false, delayMs = -1 } = {}) => {
@@ -10240,12 +10188,8 @@ function pageInstallBeautifyRuntime(
       runThoughtTranslationNow(true, modeOverride, isPreview);
       return;
     }
-    if (thoughtTrInflight) return;
     const mode = modeOverride || settings.thoughtTranslateMode || 'off';
-    const hasPrev = Boolean(thoughtTrState.translated);
-    const delay = delayMs >= 0
-      ? delayMs
-      : (mode === 'ai' ? (hasPrev ? 900 : 400) : (hasPrev ? 450 : 180));
+    const delay = delayMs >= 0 ? delayMs : (mode === 'ai' ? 250 : 40);
     thoughtTrTimer = setTimeout(() => {
       thoughtTrTimer = null;
       runThoughtTranslationNow(false, modeOverride, isPreview);
@@ -10410,34 +10354,23 @@ function pageInstallBeautifyRuntime(
 
     if (rawThought && trMode !== 'off' && trView !== 'raw') {
       const aiSig = getThoughtTrConfigSig('ai');
-      const mtSig = getThoughtTrConfigSig('machine');
       const curSig = getThoughtTrConfigSig(trMode);
       const fullKey = `${curSig}|${rawThought}`;
-      const mtKey = `${mtSig}|${rawThought}`;
-      const includeTail = isFinalText || streamPolicy !== 'hybrid';
-      const aiAssembled = trMode === 'ai' ? assembleThoughtFragments(rawThought, isFinalText, aiSig, { previewOnly: false, fallbackSig: mtSig, includeTail }) : null;
+      const includeTail = isFinalText || streamPolicy !== 'settled';
+      const streamTail = true;
+      const aiAssembled = trMode === 'ai' ? assembleThoughtFragments(rawThought, isFinalText, aiSig, { previewOnly: false, fallbackSig: getThoughtTrConfigSig('machine'), includeTail, streamTail }) : null;
       if (trMode === 'ai' && streamPolicy === 'hybrid' && !isFinalText && aiAssembled && aiAssembled.pending) {
-        // Hybrid streaming: fast machine preview per fragment while growing, then AI polish after settle or turn end
-        if (thoughtTrDesiredKey !== fullKey) {
-          if (mtKey !== thoughtTrDesiredKey) {
-            const keepsPrefix = Boolean(thoughtTrState.rawText && rawThought.startsWith(thoughtTrState.rawText.slice(0, Math.min(48, thoughtTrState.rawText.length))));
-            if (!keepsPrefix && !thoughtTrState.pending) {
-              thoughtTrState = { ...thoughtTrState, translated: '', rawText: '', skipped: false, fallback: false, fallbackReason: '', previewOnly: false, error: '' };
-            }
-            thoughtTrDesiredKey = mtKey;
-            thoughtTrDesiredText = rawThought;
-            thoughtTrDesiredMode = 'machine';
-            thoughtTrDesiredFinal = false;
-            scheduleThoughtTranslation({ force: false, modeOverride: 'machine', isPreview: true });
-          }
-          scheduleHybridAiPolish(rawThought, 2400);
+        // Hybrid streaming: fast machine preview per completed fragment while growing, then AI polish after settle or turn end
+        if (thoughtTrDesiredText !== rawThought || thoughtTrDesiredMode !== 'machine') {
+          thoughtTrDesiredKey = `${getThoughtTrConfigSig('machine')}|${rawThought}`;
+          thoughtTrDesiredText = rawThought;
+          thoughtTrDesiredMode = 'machine';
+          thoughtTrDesiredFinal = false;
+          scheduleThoughtTranslation({ force: false, modeOverride: 'machine', isPreview: true, delayMs: 80 });
         }
-      } else if (fullKey !== thoughtTrDesiredKey || thoughtTrDesiredFinal !== isFinalText) {
-        const assembled = assembleThoughtFragments(rawThought, isFinalText, curSig, { previewOnly: false, includeTail });
-        const keepsPrefix = Boolean(thoughtTrState.rawText && rawThought.startsWith(thoughtTrState.rawText.slice(0, Math.min(48, thoughtTrState.rawText.length))));
-        if (!keepsPrefix && !thoughtTrState.pending) {
-          thoughtTrState = { ...thoughtTrState, translated: '', rawText: '', skipped: false, fallback: false, fallbackReason: '', previewOnly: false, error: '' };
-        }
+        scheduleHybridAiPolish(rawThought, 2000);
+      } else if (thoughtTrDesiredText !== rawThought || thoughtTrDesiredKey !== fullKey || thoughtTrDesiredFinal !== isFinalText) {
+        const assembled = assembleThoughtFragments(rawThought, isFinalText, curSig, { previewOnly: false, includeTail, streamTail });
         thoughtTrDesiredKey = fullKey;
         thoughtTrDesiredText = rawThought;
         thoughtTrDesiredMode = trMode;
@@ -10447,8 +10380,8 @@ function pageInstallBeautifyRuntime(
           thoughtTrState = { ...thoughtTrState, ...assembled, key: fullKey, rawText: rawThought, pending: false };
         }
         const delayMs = isFinalText
-          ? 60
-          : (streamPolicy === 'settled' ? 2200 : -1);
+          ? 30
+          : (streamPolicy === 'settled' ? 2200 : (thoughtTrState.translated ? 120 : 0));
         scheduleThoughtTranslation({ force: false, modeOverride: trMode, isPreview: false, delayMs });
       }
     } else if (!rawThought) {
@@ -12577,9 +12510,10 @@ export function buildRuntimeBundle(owner, initialSettings) {
   const applyDomLangSrc = applyPluginDomLanguage.toString();
   const fragHelperSrc = reasoningFragments.toString();
   const assembleFragSrc = assembleThoughtFragmentsPure.toString();
+  const schedSrc = ThoughtFragmentScheduler.toString();
   const dictSrc = JSON.stringify(ZH_EXACT) + JSON.stringify(ZH_PATTERNS) + JSON.stringify(ZH_ATTR_PATTERNS) + JSON.stringify(UI_EN_EXACT) + JSON.stringify(UI_EN_PATTERNS);
-  const hash = createHash('sha256').update(fnSrc + qHelperSrc + guardHelperSrc + styleHelperSrc + popoverLayoutHelperSrc + sidebarLayoutHelperSrc + resolveLangSrc + translateUiSrc + applyDomLangSrc + fragHelperSrc + assembleFragSrc + dictSrc).digest('hex').slice(0, 16);
-  const code = `(${fnSrc})(${Number(owner)},${JSON.stringify(hash)},${JSON.stringify(BINDING_NAME)},${JSON.stringify(ZH_EXACT)},${JSON.stringify(ZH_PATTERNS)},${JSON.stringify(ZH_ATTR_PATTERNS)},${JSON.stringify(initialSettings)},(${qHelperSrc}),(${guardHelperSrc}),(${styleHelperSrc}),(${popoverLayoutHelperSrc}),(${sidebarLayoutHelperSrc}),${JSON.stringify(UI_EN_EXACT)},${JSON.stringify(UI_EN_PATTERNS)},(${resolveLangSrc}),(${translateUiSrc}),(${applyDomLangSrc}),(${fragHelperSrc}),(${assembleFragSrc}))`;
+  const hash = createHash('sha256').update(fnSrc + qHelperSrc + guardHelperSrc + styleHelperSrc + popoverLayoutHelperSrc + sidebarLayoutHelperSrc + resolveLangSrc + translateUiSrc + applyDomLangSrc + fragHelperSrc + assembleFragSrc + schedSrc + dictSrc).digest('hex').slice(0, 16);
+  const code = `(${fnSrc})(${Number(owner)},${JSON.stringify(hash)},${JSON.stringify(BINDING_NAME)},${JSON.stringify(ZH_EXACT)},${JSON.stringify(ZH_PATTERNS)},${JSON.stringify(ZH_ATTR_PATTERNS)},${JSON.stringify(initialSettings)},(${qHelperSrc}),(${guardHelperSrc}),(${styleHelperSrc}),(${popoverLayoutHelperSrc}),(${sidebarLayoutHelperSrc}),${JSON.stringify(UI_EN_EXACT)},${JSON.stringify(UI_EN_PATTERNS)},(${resolveLangSrc}),(${translateUiSrc}),(${applyDomLangSrc}),(${fragHelperSrc}),(${assembleFragSrc}),(${schedSrc}))`;
   return { code, hash };
 }
 
@@ -12756,6 +12690,7 @@ export function startBeautifyInjector({
   };
 
   const listPages = async () => {
+    let lastFetchErr = null;
     const now = Date.now();
     if (lastListAt && now - lastListAt < 4000) return cachedPages;
     const { files, directPorts } = resolveDevToolsPortCandidates();
@@ -12792,7 +12727,7 @@ export function startBeautifyInjector({
 
     let hadRealCdpEndpoint = false;
     const probePort = async port => {
-      const res = await loopbackFetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(2000), redirect: 'error' });
+      const res = await loopbackFetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(900), redirect: 'error' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const targets = await res.json();
       if (!Array.isArray(targets)) throw new Error('invalid /json/list');
@@ -12825,15 +12760,26 @@ export function startBeautifyInjector({
       return cachedPages;
     };
 
-    let lastFetchErr = null;
-    for (const port of portCandidates) {
-      try {
-        const res = await probePort(port);
-        if (res !== null) return res;
-      } catch (err) {
-        lastFetchErr = err;
-        if (String(port) === lastWorkingPort) lastWorkingPort = '';
-      }
+    const probeList = async ports => {
+      let lastErr = null;
+      let matchedAny = null;
+      await Promise.all(ports.map(async port => {
+        try {
+          const res = await probePort(port);
+          if (res !== null && matchedAny === null) matchedAny = res;
+        } catch (err) {
+          lastErr = err;
+          if (String(port) === lastWorkingPort) lastWorkingPort = '';
+        }
+      }));
+      if (matchedAny !== null) return matchedAny;
+      throw lastErr || new Error('no reachable CDP port');
+    };
+    try {
+      const r = await probeList(portCandidates);
+      return r;
+    } catch (err) {
+      lastFetchErr = err;
     }
 
     // Throttled host process fallback when DevToolsActivePort was deleted before sidecar started
@@ -12841,19 +12787,16 @@ export function startBeautifyInjector({
       lastProcessScanAt = now;
       processScanPorts = await discoverHostPorts();
     }
-    let probedExtra = false;
-    for (const port of processScanPorts) {
-      if (seenPorts.has(String(port))) continue;
-      addPort(port);
-      probedExtra = true;
+    const extraPorts = processScanPorts.filter(p => !seenPorts.has(String(p)));
+    for (const p of extraPorts) addPort(p);
+    if (extraPorts.length > 0) {
       try {
-        const res = await probePort(port);
-        if (res !== null) return res;
+        return await probeList(extraPorts);
       } catch (err) {
         lastFetchErr = err;
       }
     }
-
+    const probedExtra = extraPorts.length > 0;
     const hasExplicitCdpSource = files.length > 0 || directPorts.length > 0 || hadRealCdpEndpoint;
     if (!hasExplicitCdpSource || (portCandidates.length === 0 && !probedExtra)) {
       cdpState = 'missing';
@@ -13328,6 +13271,7 @@ export function startBeautifyInjector({
     return { ok: false, error: '未连接到 Antigravity 调试页面' };
   };
 
+  // Fast lightweight interval for thought card DOM updates; tick handles heavy telemetry sync
   const timer = setInterval(tick, INTERVAL_MS);
   void tick();
   return {

@@ -13,10 +13,23 @@ BRANCH="${AGY_BRANCH:-main}"
 mkdir -p "$(dirname "$TARGET")"
 BACKUP=""
 if [ -e "$TARGET" ]; then
-  BACKUP="$TARGET.bak-$(date +%Y%m%d-%H%M%S)"
+  BACKUP_DIR="$(dirname "$TARGET")"
+  BACKUP_ROOT="$(dirname "$BACKUP_DIR")/agy-beautify-backups"
+  mkdir -p "$BACKUP_ROOT"
+  BACKUP="$BACKUP_ROOT/agy-beautify.bak-$(date +%Y%m%d-%H%M%S)"
   echo "[AGY Beautify] 备份已有安装 -> $BACKUP"
   mv "$TARGET" "$BACKUP"
 fi
+
+# Migrate legacy backups left inside plugins/ (which Antigravity loads as duplicate plugins)
+PARENT_DIR="$(dirname "$TARGET")"
+BACKUP_ROOT="$(dirname "$PARENT_DIR")/agy-beautify-backups"
+for lb in "$PARENT_DIR"/agy-beautify.bak-*; do
+  if [ -d "$lb" ]; then
+    mkdir -p "$BACKUP_ROOT"
+    mv "$lb" "$BACKUP_ROOT/" 2>/dev/null && echo "[AGY Beautify] 已将 plugins 下的旧备份移至 $BACKUP_ROOT/" || true
+  fi
+done
 
 TMP="$(mktemp -d 2>/dev/null || mktemp -d -t agy-beautify-install)"
 cleanup() { rm -rf "$TMP"; }
