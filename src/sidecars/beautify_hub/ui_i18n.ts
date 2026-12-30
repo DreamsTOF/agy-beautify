@@ -839,6 +839,8 @@ export const UI_EN_EXACT = {
   '最大并发子代理数': 'Max Concurrent Subagents',
   '防风控错峰间隔': 'Rate-Limit Stagger Delay',
   '单次任务超时上限': 'Per-Task Timeout',
+  '单次任务超时上限（0 = 不限时）': 'Per-Task Timeout (0 = unlimited)',
+  '不限时': 'Unlimited',
   '🎯 手动指定角色与子模型直接派发': '🎯 Manual Dispatch by Role & Sub-Model',
   '权限：跟随上限': 'Perm: Ceiling',
   '🔒 本次只读': '🔒 Read-Only Once',

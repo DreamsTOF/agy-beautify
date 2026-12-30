@@ -1566,7 +1566,8 @@ export async function runOpenAiAgentLoop({
 
   const tools = isPing ? [] : buildWorkspaceToolDefs(permissionMode);
   const startedAt = Date.now();
-  const hardDeadline = startedAt + totalTimeoutMs;
+  const unlimitedTotal = !(Number(totalTimeoutMs) > 0);
+  const hardDeadline = unlimitedTotal ? Number.POSITIVE_INFINITY : startedAt + totalTimeoutMs;
   let finalText = '';
   let autoFinalized = false;
   let step = 0;
@@ -1582,7 +1583,7 @@ export async function runOpenAiAgentLoop({
 
     const needFinalize = !isPing && tools.length > 0 && (
       turn > maxTurns
-      || (turn >= 3 && (Date.now() - startedAt) >= softTimeoutMs)
+      || (Number(softTimeoutMs) > 0 && turn >= 3 && (Date.now() - startedAt) >= softTimeoutMs)
     );
     if (needFinalize) {
       autoFinalized = true;
@@ -1594,7 +1595,7 @@ export async function runOpenAiAgentLoop({
     }
 
     const turnTools = needFinalize ? [] : tools;
-    const perTurnTimeout = Math.max(15_000, Math.min(120_000, remainMs));
+    const perTurnTimeout = Number.isFinite(remainMs) ? Math.max(15_000, Math.min(120_000, remainMs)) : 120_000;
 
     let res;
     if (effectiveWire === 'responses') {

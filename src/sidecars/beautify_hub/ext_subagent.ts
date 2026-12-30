@@ -9,7 +9,7 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { rawFs, withNoAsar } from './raw_fs.mjs';
-import { getConfigDir } from './settings.mjs';
+import { getConfigDir, MAX_SUBAGENT_TIMEOUT_SEC } from './settings.mjs';
 import { isDshAcpInstalled, runDshAcpTurn } from './dsh_acp.mjs';
 import {
   allocateBatchId,
@@ -160,7 +160,7 @@ export const DEFAULT_EXT_SUBAGENT_STATE = {
   allowedModels: [],
   rolePresets: DEFAULT_ROLE_PRESETS,
   permissionMode: 'read-only',
-  timeoutSec: 360,
+  timeoutSec: 0, // 0 = unlimited total task time; positive values cap a single task (up to MAX_SUBAGENT_TIMEOUT_SEC)
   maxConcurrent: 2,
   cooldownSec: 2,
   activeConversationId: '',
@@ -378,10 +378,14 @@ export function normalizeFanoutTasks(tasks = [], defaults = {}) {
   return { ok: true, tasks: out };
 }
 
-export function computeTimeoutPlan(timeoutSec = 360, permissionMode = 'read-only') {
-  const sec = Math.max(20, Math.min(900, Math.round(Number(timeoutSec) || 360)));
-  const totalMs = sec * 1000;
-  const canAutoFinalize = sec >= 60;
+export const ACP_IDLE_TIMEOUT_MS = 600_000; // 10 minutes without any streamed ACP event cancels the turn
+
+export function computeTimeoutPlan(timeoutSec = 0, permissionMode = 'read-only') {
+  const rawSec = Math.round(Number(timeoutSec) || 0);
+  const unlimited = rawSec <= 0;
+  const sec = unlimited ? 0 : Math.max(20, Math.min(MAX_SUBAGENT_TIMEOUT_SEC, rawSec));
+  const totalMs = unlimited ? 0 : sec * 1000; // 0 = no total timeout timer
+  const canAutoFinalize = !unlimited && sec >= 60;
   const finalizeReserveMs = canAutoFinalize
     ? Math.min(65_000, Math.max(40_000, Math.round(totalMs * 0.22)))
     : 0;
@@ -445,11 +449,10 @@ export function buildSubagentPrompt({
   if (includeDiscipline) {
     const safePerm = sanitizePermissionMode(permissionMode, 'read-only');
     const isReadOnly = safePerm === 'read-only';
-    const stepCap = maxSteps > 0 ? Math.round(maxSteps) : (isReadOnly ? 10 : 16);
     const disciplineLines = [
       '[Execution Discipline]',
-      '- Stay strictly within the requested target files/scope. NEVER full-read huge unrelated files (such as test suites, UI bundles, or 3,000+ line sibling files); if you need a caller reference, use targeted grep + a narrow line slice only.',
-      `- Target <= ${stepCap} tool steps total and avoid redundant re-reads. Keep internal thinking crisp and concise — once the requested facts/code are verified, STOP exploring immediately and output the answer.`,
+      '- Scope: own the whole assigned workstream end to end. When the task assigns modules, directories, files, or a feature, that entire scope is yours to explore, edit, and verify — size is expected. For a single-fact lookup, use targeted grep + a narrow line slice instead of full-reading unrelated files.',
+      '- Completion: finish only when every acceptance criterion is implemented and verified. Use as many tool steps as the work needs, skip redundant re-reads, keep internal thinking crisp, and return partial results only when genuinely blocked (name the blocker and what remains).',
       '- Anti-False-Positive Guard Check: before claiming ANY bug, security risk, or broken branch, read at least 20 lines BEFORE the target line (and relevant callers) to verify no earlier `if (...) continue/return` or platform guard already prevents the path; state the verified guard check briefly. During security audits, explicitly check shell/command/template interpolation sinks (`bash -c`, `exec`, `eval`, config newline injection).',
     ];
     if (isReadOnly) {
@@ -605,7 +608,7 @@ export function sanitizeExtSubagentState(raw) {
     allowedModels,
     rolePresets: sanitizeRolePresets(obj.rolePresets),
     permissionMode: sanitizePermissionMode(obj.permissionMode, 'read-only'),
-    timeoutSec: clamp(obj.timeoutSec, 30, 900, 360),
+    timeoutSec: clamp(obj.timeoutSec, 0, MAX_SUBAGENT_TIMEOUT_SEC, 0),
     maxConcurrent: clamp(obj.maxConcurrent, 1, 16, 2),
     cooldownSec: clamp(obj.cooldownSec, 0, 30, 2),
     activeConversationId: typeof obj.activeConversationId === 'string' ? obj.activeConversationId.trim().slice(0, 120) : '',
@@ -2594,7 +2597,10 @@ export function createExtSubagentManager({
     if (effectiveSessionId) activeSessionIds.add(effectiveSessionId);
 
     const displayRole = String(role || matchedRole?.name || (fromPanel ? '用户编排' : '主模型派发')).slice(0, 48);
-    const timeoutPlan = computeTimeoutPlan(Number(timeoutSec) || state.timeoutSec || 360, effPerm);
+    const requestedTimeoutSec = Number(timeoutSec) > 0
+      ? Number(timeoutSec)
+      : (Number(state.timeoutSec) > 0 ? Number(state.timeoutSec) : 0);
+    const timeoutPlan = computeTimeoutPlan(requestedTimeoutSec, effPerm);
     const composedPrompt = effIsPing
       ? cleanTask
       : buildSubagentPrompt({
@@ -2999,12 +3005,14 @@ export function createExtSubagentManager({
         runningProcs.set(jobId, { abortController: ac, pid: 0, job });
         emitChanged(true);
 
-        killTimer = setTimeout(() => {
-          if (settled) return;
-          pushJobEvent(job, 'error', '执行超时，已自动中止', `超过 ${Math.round(effTimeoutMs / 1000)} 秒`);
-          ac.abort(new Error(`执行超时（>${Math.round(effTimeoutMs / 1000)}s）`));
-        }, effTimeoutMs + 2000);
-        killTimer.unref?.();
+        if (effTimeoutMs > 0) {
+          killTimer = setTimeout(() => {
+            if (settled) return;
+            pushJobEvent(job, 'error', '执行超时，已自动中止', `超过 ${Math.round(effTimeoutMs / 1000)} 秒`);
+            ac.abort(new Error(`执行超时（>${Math.round(effTimeoutMs / 1000)}s）`));
+          }, effTimeoutMs + 2000);
+          killTimer.unref?.();
+        }
 
         (async () => {
           const apiKey = getApiConnectionKey(matchedApiConn.id, configDir);
@@ -3110,8 +3118,8 @@ export function createExtSubagentManager({
               dshHome: detected?.dshHome || undefined,
               dataDir: join(configDir, 'dsh-acp'),
               additionalDirectories: Array.isArray(extraDirs) ? extraDirs : [],
-              timeoutMs: effTimeoutMs,
-              idleTimeoutMs: Math.max(30_000, Math.min(effTimeoutMs, 180_000)),
+              timeoutMs: effTimeoutMs, // 0 = no total timeout; only the idle watchdog below applies
+              idleTimeoutMs: ACP_IDLE_TIMEOUT_MS,
               signal: ac.signal,
               onSessionCreated: sid => {
                 if (!sid) return;
@@ -3218,14 +3226,16 @@ export function createExtSubagentManager({
         runningProcs.set(jobId, { child, pid: child.pid || 0, job });
         emitChanged(true);
 
-        killTimer = setTimeout(() => {
-          if (settled) return;
-          const sidHint = job.sessionId ? `（已保留 Codex 会话 session_id=${job.sessionId}）` : '';
-          pushJobEvent(job, 'error', '执行超时，已自动中止', `超过 ${Math.round(effTimeoutMs / 1000)} 秒${sidHint}`);
-          killProcessTree(child.pid);
-          finish('timeout', `Codex CLI 子代理执行超时（>${Math.round(effTimeoutMs / 1000)}s）${sidHint}`);
-        }, effTimeoutMs);
-        killTimer.unref?.();
+        if (effTimeoutMs > 0) {
+          killTimer = setTimeout(() => {
+            if (settled) return;
+            const sidHint = job.sessionId ? `（已保留 Codex 会话 session_id=${job.sessionId}）` : '';
+            pushJobEvent(job, 'error', '执行超时，已自动中止', `超过 ${Math.round(effTimeoutMs / 1000)} 秒${sidHint}`);
+            killProcessTree(child.pid);
+            finish('timeout', `Codex CLI 子代理执行超时（>${Math.round(effTimeoutMs / 1000)}s）${sidHint}`);
+          }, effTimeoutMs);
+          killTimer.unref?.();
+        }
 
         const handleCodexLine = line => {
           const ev = parseCodexJsonLine(line);
@@ -3375,14 +3385,16 @@ export function createExtSubagentManager({
         softTimer.unref?.();
       }
 
-      killTimer = setTimeout(() => {
-        if (settled || finalizing) return;
-        const sidHint = job.sessionId ? `（已保留热会话 session_id=${job.sessionId}，可直接续接追问汇总）` : '';
-        pushJobEvent(job, 'error', '执行超时，已自动中止', `超过 ${Math.round(effTimeoutMs / 1000)} 秒${sidHint}`);
-        killProcessTree(child.pid);
-        finish('timeout', `外部子代理执行超时（>${Math.round(effTimeoutMs / 1000)}s），已强杀进程树${sidHint}`);
-      }, effTimeoutMs);
-      killTimer.unref?.();
+      if (effTimeoutMs > 0) {
+        killTimer = setTimeout(() => {
+          if (settled || finalizing) return;
+          const sidHint = job.sessionId ? `（已保留热会话 session_id=${job.sessionId}，可直接续接追问汇总）` : '';
+          pushJobEvent(job, 'error', '执行超时，已自动中止', `超过 ${Math.round(effTimeoutMs / 1000)} 秒${sidHint}`);
+          killProcessTree(child.pid);
+          finish('timeout', `外部子代理执行超时（>${Math.round(effTimeoutMs / 1000)}s），已强杀进程树${sidHint}`);
+        }, effTimeoutMs);
+        killTimer.unref?.();
+      }
 
       const handleLine = line => {
         if (finalizing) return;
@@ -3522,7 +3534,7 @@ export function createExtSubagentManager({
     }
 
     const effectiveSyncWaitMs = Number(syncWaitMs) > 0
-      ? Math.min(timeoutPlan.totalMs, Math.round(Number(syncWaitMs)))
+      ? (timeoutPlan.totalMs > 0 ? Math.min(timeoutPlan.totalMs, Math.round(Number(syncWaitMs))) : Math.round(Number(syncWaitMs)))
       : 0;
     const finalSnap = effectiveSyncWaitMs > 0
       ? await Promise.race([

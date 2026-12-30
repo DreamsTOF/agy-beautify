@@ -327,7 +327,7 @@ export const DEFAULT_SETTINGS = {
   extSubagentWakeup: true, // native zero-polling wakeup via Antigravity agentapi send-message
   extSubagentDshTransport: 'auto', // 'auto' | 'acp' | 'headless' — DSH subagent transport (auto = ACP with headless fallback)
   extSubagentCustomDirective: '',
-  extSubagentTimeoutSec: 360,
+  extSubagentTimeoutSec: 0, // 0 = unlimited total task time (ACP keeps a 10-minute no-output idle watchdog)
   extSubagentMaxConcurrent: 2,
   extSubagentCooldownSec: 2,
   extSubagentShowDrawer: true,
@@ -540,6 +540,8 @@ export const PRESETS = [
 ];
 
 const MAX_HISTORY = 25;
+
+export const MAX_SUBAGENT_TIMEOUT_SEC = 3600;
 
 export function getConfigDir() {
   return join(homedir(), '.gemini', 'config', 'agy-beautify');
@@ -1158,7 +1160,7 @@ export function sanitizeSettings(raw) {
     extSubagentCustomDirective: typeof obj.extSubagentCustomDirective === 'string'
       ? obj.extSubagentCustomDirective.trim().slice(0, 400)
       : DEFAULT_SETTINGS.extSubagentCustomDirective,
-    extSubagentTimeoutSec: Math.round(clamp(obj.extSubagentTimeoutSec, 30, 900, DEFAULT_SETTINGS.extSubagentTimeoutSec)),
+    extSubagentTimeoutSec: Math.round(clamp(obj.extSubagentTimeoutSec, 0, MAX_SUBAGENT_TIMEOUT_SEC, DEFAULT_SETTINGS.extSubagentTimeoutSec)),
     extSubagentMaxConcurrent: Math.round(clamp(obj.extSubagentMaxConcurrent, 1, 16, DEFAULT_SETTINGS.extSubagentMaxConcurrent)),
     extSubagentCooldownSec: Math.round(clamp(obj.extSubagentCooldownSec, 0, 30, DEFAULT_SETTINGS.extSubagentCooldownSec)),
     extSubagentShowDrawer: bool('extSubagentShowDrawer', DEFAULT_SETTINGS.extSubagentShowDrawer),

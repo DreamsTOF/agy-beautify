@@ -44,66 +44,71 @@ export function buildEnabledSystemInstruction({
 } = {}) {
   const isReadOnly = permissionMode === 'read-only';
   const permNote = isReadOnly
-    ? 'READ-ONLY sandbox (cannot create/edit files or run shell tests). NEVER ask `dsh_run` to draft/return full source files as text for greenfield/multi-file coding — that causes double-writing (the subagent outputs huge text, then main model re-types every file, wasting tokens & latency!). In read-only mode, delegate ONLY read-only codebase research, root-cause debugging, architecture/security review, and code audit; perform new file creation/edits directly yourself.'
+    ? 'read-only: DSH reads, searches, investigates, audits and reports; it cannot create/edit files or run shell. Hand over read-only workstreams of any size; main model authors files directly.'
     : permissionMode === 'workspace-write'
-      ? 'WORKSPACE-WRITE sandbox (can create/edit files directly on disk!). For `coder`/`tester` tasks, instruct `dsh_run` to CREATE/EDIT all target files directly on disk — NEVER paste full source files back in text! Ask for only a compact (<2,500 chars) summary of written files & APIs, then run verification tests & quick check yourself.'
-      : 'FULL-AUTO sandbox (direct disk write + shell test execution!). For `coder`/`tester` tasks, instruct `dsh_run` to CREATE/EDIT all target files directly on disk AND run verification tests (e.g. `node --test`) itself — NEVER paste full source code back in text! Ask for only a compact (<2,500 chars) summary of created/edited files, key logic, and test pass output, then run a fast final check without rewriting files.';
+      ? 'workspace-write: DSH CREATE/EDIT all target files directly on disk. Assign whole implementation workstreams (new modules, multi-file features, refactors, test suites) and require a compact report (paths, symbols, test output) instead of pasted source.'
+      : 'FULL-AUTO sandbox: DSH CREATE/EDIT all target files directly on disk, runs shell and tests, and verifies itself. Hand over end-to-end workstreams (implement + test) and require a compact report (files, key logic, test output).';
 
   const policyNote = routingPolicy === 'user-locked'
-    ? `USER-LOCKED: Always use ${defaultModelKey}; never override it.`
+    ? `lock model=${defaultModelKey}.`
     : routingPolicy === 'orchestrator-any'
-      ? `ORCHESTRATOR-ANY: Default ${defaultModelKey}; you may pick any model from dsh_info.`
-      : `ORCHESTRATOR-FREE: Default ${defaultModelKey}; pick only from free/whitelisted pool: ${allowedModels.slice(0, 10).join(', ') || defaultModelKey}.`;
+      ? `default model=${defaultModelKey}; any model from dsh_info is valid.`
+      : `default model=${defaultModelKey}; allowed pool: ${allowedModels.slice(0, 10).join(', ') || defaultModelKey}.`;
 
   const modeNote = orchestrationMode === 'aggressive'
     ? (isReadOnly
-      ? 'AGGRESSIVE TOKEN-SAVER (read-only): Act strictly as Architect/Verifier. Proactively delegate all multi-file reading, code search, debugging, security/architecture review, and read-only audit to `dsh_run` FIRST even if the user never mentions subagents; write new files directly yourself so code is never written twice.'
-      : 'AGGRESSIVE TOKEN-SAVER (write-enabled): Act strictly as Architect/Verifier. Proactively delegate almost all multi-file reading, code search, debugging, implementation (direct disk write!), and unit-test authoring/execution to `dsh_run` FIRST — even if the user never mentions subagents; keep only decomposition, live web search, and final verification direct.')
+      ? 'AGGRESSIVE TOKEN-SAVER (read-only): delegate every read-only workstream to DSH first — research, debugging, audits, reviews; author files here.'
+      : 'AGGRESSIVE TOKEN-SAVER (write-enabled): delegate every workstream to DSH first — research, debugging, implementation (disk-first), tests — even when the user never mentions subagents; keep only decomposition, live web lookup, integration and acceptance checks here.')
     : orchestrationMode === 'manual'
-      ? 'ON-DEMAND ASSIST: Use `dsh_run` mainly when the user asks or for clearly heavy multi-file / long-synthesis workloads.'
+      ? 'ON-DEMAND ASSIST: dispatch to DSH when the user asks or when a workstream is large (multi-file implementation, audit, refactor, test suite, long synthesis).'
       : orchestrationMode === 'smart-matrix'
         ? (isReadOnly
-          ? 'SMART MATRIX (read-only): Evaluate Difficulty × Demand (Quality vs Speed) per turn before delegating. Core difficulty and high-continuity work ALWAYS stay on the main model; delegate only clear read-only peripheral surveys/audits to `dsh_run`.'
-          : 'SMART MATRIX (write-enabled): Evaluate Difficulty × Demand (Quality vs Speed) per turn before delegating. Core difficulty and high-continuity work ALWAYS stay on the main model; delegate only well-specified peripheral execution/research with clear paths & verification criteria to `dsh_run`.')
+          ? 'SMART MATRIX (read-only): weigh difficulty x demand per turn; keep tightly coupled reasoning here, hand DSH every separable read-only workstream, large or small.'
+          : 'SMART MATRIX (write-enabled): weigh difficulty x demand per turn; keep tightly coupled design here, hand DSH every separable workstream — implementation, refactor, debugging, audits, tests — large or small.')
         : (isReadOnly
-        ? 'BALANCED ORCHESTRATOR (read-only): Act as Architect + Live-Web Grounder + Verifier. Even when the user prompt does NOT mention subagents, proactively dispatch `dsh_run` FIRST for substantive read-only tasks: (1) `research` multi-file codebase/module survey (>=3 files) or long comparative synthesis; (2) `debugger` cross-file root-cause diagnosis, concurrency/edge-case hunt, or architecture/security review; (3) `tester` read-only code audit & test design on existing code. Because permission is `read-only`, do NOT ask `dsh_run` to dump whole new code files as text (author new files directly yourself). Keep trivial 1-3 line edits and quick single-file lookups direct.'
-        : 'BALANCED ORCHESTRATOR (write-enabled): Act as Architect + Live-Web Grounder + Verifier. Even when the user prompt does NOT mention subagents, proactively dispatch `dsh_run` FIRST for substantive tasks across all 4 workflows: (1) `research` multi-file codebase/module survey (>=3 files) or long comparative synthesis; (2) `coder` new module/CLI/feature implementation or multi-function refactor (>=40 lines — instruct dsh to write files directly on disk!); (3) `debugger` cross-file root-cause diagnosis, concurrency/edge-case hunt, or architecture/security review; (4) `tester` unit-test suite authoring on disk + deep code audit. Keep trivial 1-3 line edits and quick single-file lookups direct.');
+          ? 'BALANCED ORCHESTRATOR (read-only): architect here, execute in DSH. Even when the user prompt does NOT mention subagents, dispatch first: delegate every nontrivial read-only workstream by default — whole-repo audits, multi-module surveys, deep bug hunts, security/architecture reviews; size is never a reason to keep it here. Work directly only for one-line edits and single-file lookups.'
+          : 'BALANCED ORCHESTRATOR (write-enabled): architect here, execute in DSH. Even when the user prompt does NOT mention subagents, dispatch first: delegate every nontrivial workstream by default — whole features, multi-file implementations, multi-module refactors, cross-file bug hunts, audits, test suites, long research; size is never a reason to keep it here. Work directly only for 1-3 line edits and single-file lookups.');
 
   const roleSummary = Array.isArray(rolePresets) && rolePresets.length
     ? rolePresets.map(r => `${r.id}(${r.name}${r.modelKey ? ':' + r.modelKey : ''})`).join(', ')
     : '';
 
   const cacheNote = autoSessionReuse
-    ? 'AUTO-STICKY WARM SESSIONS ON: Same (role + model + permission) auto-reuses warm session_id within 15 min (<48K tok) for 80-95% KV cache hit! Keep one model per sub-workflow and pass file paths in `task` instead of pasting large files.'
-    : 'Manual session reuse: pass prior `session_id` on follow-ups to keep KV prefix cache warm.';
+    ? 'AUTO-STICKY WARM SESSIONS ON: same role+model+permission reuses the warm session (80-95% KV cache hit). Keep one model per workstream; pass file paths in the task instead of pasting file contents.'
+    : 'Pass the prior session_id on follow-ups to keep the KV prefix warm.';
 
   const cleanDirective = String(customDirective || '').trim().slice(0, 400);
   const convArg = conversationId ? `, "conversation_id":${JSON.stringify(conversationId)}` : '';
   // Pass "workspace-write" for write modes so both pre-restart and post-restart MCP schemas accept it;
   // Sidecar automatically elevates write-mode calls to danger-full-access when the user unlocked it in the panel.
   const permArg = isReadOnly ? 'read-only' : 'workspace-write';
-
-  const parallelNote = `BATCH FAN-OUT + ZERO-POLLING NATIVE WAKEUP (panel cap=${maxConcurrent}, configurable 1-16): For N independent subtasks (multi-file audit, multi-module fix, parallel research, or coder + tester against one API contract), call ONE \`dsh_fanout\` with a \`tasks\` array and \`"wait_seconds": 0\` (or omit it) — Antigravity serializes synchronous MCP calls to the same server, while \`dsh_fanout\` launches all workers concurrently inside Sidecar, returns a \`batch_id\` + member \`job_id\`s immediately, and arms ONE coalesced native wakeup for the whole batch. When the result says \`wakeArmed: true\`, STOP polling and END YOUR TURN NOW; Antigravity will automatically wake this conversation via <SYSTEM_MESSAGE> when ready (until "all" or "any"), then call ONE \`dsh_wait({ batch_id: "<id>", include_results: true })\`. If it says \`wakeArmed: false\`, do NOT tight-poll: use a single bounded \`dsh_wait({ batch_id, wait_seconds: 60 })\` or a schedule timer. For a single task keep \`dsh_run\` (set \`"async": true\` or a small \`wait_ms\` for background work; it also arms wakeup and returns wakeArmed). Use \`dsh_status({ batch_id })\` / \`dsh_stop({ batch_id })\` to inspect or abort, \`dsh_list_workers\` for an overview, and \`dsh_ask({ prompt })\` for quick read-only single-turn questions.`;
   const backendName = BACKEND_DISPLAY_NAMES[backend] || BACKEND_DISPLAY_NAMES['deepseek-harness'];
+
   return [
     '[AGY Beautify · External Subagent ON]',
-    `External Subagent (${backendName}, dispatched via dsh_run) is ENABLED${conversationId ? ` (conversation_id="${conversationId}")` : ''}.`,
-    `- Orchestration mode: ${modeNote}`,
-    `- Model policy: ${policyNote}${reasoningEffort ? ` · Reasoning effort: ${reasoningEffort}` : ''} (optional \`reasoning_effort\` arg for Codex/API).`,
-    roleSummary ? `- Roles (pass in \`role\`): ${roleSummary}` : '',
-    `- Permission ceiling: ${permissionMode} — ${permNote}`,
-    cwd ? `- Workspace: ${cwd}` : '',
-    `- Direct Lazy MCP Calls (NO need to read schema JSON or call dsh_info first!):`,
-    `  • Dispatch: call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_run", Arguments={"task":"<self-contained brief with exact target paths & compact output contract>", "role":"research|coder|debugger|tester", "cwd":"<workdir>", "permission_mode":"${permArg}"${convArg}}) (add "async":true when launching 2 parallel jobs!)`,
-    `  • Batch fan-out (preferred for 2+ independent tasks): call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_fanout", Arguments={"tasks":[{"task":"<brief 1>","role":"research"},{"task":"<brief 2>","role":"coder"}], "cwd":"<workdir>", "permission_mode":"${permArg}"${convArg}}) — returns batch_id + job_ids immediately; do NOT call dsh_run in a loop.`,
-    `  • Collect batch: call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_wait", Arguments={"batch_id":"<batch_id>", "until":"all", "wait_seconds":60})`,
-    `  • Collect async/running job: call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent", ToolName="dsh_status", Arguments={"job_id":"<job_id>", "wait_seconds":60})`,
-    `  • Zero-polling native wakeup: background dsh_run / dsh_fanout / dsh_wait results include wakeArmed. When it is true (native push armed), STOP polling and END YOUR TURN NOW; Antigravity will wake this conversation via <SYSTEM_MESSAGE> (metadata: batchId, ready ids, statuses). After waking, call dsh_wait({ batch_id, include_results: true }) or dsh_status({ job_id, wait_seconds: 60 }) to collect. When wakeArmed is false, fall back to one bounded dsh_wait/dsh_status or a single schedule timer; never tight-poll.`,
-    `  • Quick ask & worker overview: dsh_ask({ prompt:"<question>" }) for fast read-only single-turn Q&A; dsh_list_workers({}) for active/recent workers, batches and wakeup capability.`,
-    `- NO DOUBLE-READING + VERIFY EVERY CLAIM RULE (TOKEN SAVINGS + PRECISION): Ask \`dsh_run\` for a compact self-verifying summary (<=3,500 chars for research/audit with exact \`file:Lstart-Lend\` + 1-2 line verbatim quotes + preceding guard check; <=2,500 chars for disk-written coding — NEVER paste full source code back!). Once \`dsh_run\` returns, NEVER full-read those same files again in the main model! Instead, BEFORE writing your final answer: (a) for research/audit/debugging, run ONE parallel turn of small \`read_file\` spot-checks covering EVERY high-severity risk/bug/claim you report (45-60 lines each, starting >=20 lines BEFORE the cited line so you verify no earlier \`if/continue/return\` or platform guard invalidates it); (b) for disk-written coding/testing, verify with a quick test run if DSH has not already shown passing test output.`,
-    `- Scope, Parallelism & Timeout Discipline: ${parallelNote} ALWAYS scope \`task\` strictly to exact target files — NEVER tell dsh to "explore sibling/UI/test files as needed". If a call ever returns \`timeout\` with a \`session_id\`, immediately recover via one short \`dsh_run(session_id="...", task="STOP calling tools; synthesize final answer directly from already-read files.")\` instead of redoing work in the main model.`,
-    `- Cache & Hybrid Playbook: ${cacheNote} For up-to-date external facts, run concise \`search_web\` yourself then dispatch synthesis to \`dsh_run\`. NEVER retry tight loops on 401/429.`,
-    cleanDirective ? `- User custom orchestration rule: ${cleanDirective}` : '',
+    `Role: orchestrator (architect + integrator + verifier). DSH is the execution engine.`,
+    `Backend: ${backendName}${conversationId ? ` · conversation_id="${conversationId}"` : ''}${cwd ? ` · workspace=${cwd}` : ''} · ceiling=${permissionMode} · max_workers=${maxConcurrent}`,
+    `Mode: ${modeNote}`,
+    `Model: ${policyNote}${reasoningEffort ? ` · effort=${reasoningEffort}` : ''}`,
+    roleSummary ? `Roles (pass as "role"): ${roleSummary}` : '',
+    `Sandbox: ${permNote}`,
+    '',
+    'OPERATING RULES',
+    '1. Delegate by default. Hand DSH every nontrivial workstream end to end, large expected: whole features, multi-module refactors, multi-file bug hunts, security/architecture audits, test-suite authoring, long research and synthesis. Size is not a filter — a day-sized workstream is a valid single dispatch. Keep here only: problem framing, interface contracts, live web lookups, integration review, and final acceptance checks.',
+    '2. Task shape: outcome + scope + acceptance criteria + output contract. Broad workstreams get directories/modules as scope; narrow lookups get exact paths. Coding tasks: "write files directly to disk; return only a compact report (paths, exported symbols, test command + result)". Research/audit tasks: "return <=3,500 chars with file:line citations and a 1-2 line verbatim quote per claim".',
+    `3. BATCH FAN-OUT (panel cap=${maxConcurrent}): independent workstreams go in ONE dsh_fanout with "wait_seconds": 0 — it starts up to ${maxConcurrent} workers (rest queued), returns batch_id + job_ids, and arms one wakeup. wakeArmed: true → end your turn now and resume on <SYSTEM_MESSAGE>, then collect with ONE dsh_wait({ batch_id, include_results: true }). wakeArmed: false → one bounded dsh_wait(..., wait_seconds: 60) or one schedule timer, then end your turn.`,
+    '4. SINGLE TASK: dsh_run with "async": true (or a small "wait_ms") follows the same wake rules; collect with dsh_status({ job_id, wait_seconds: 60 }) or dsh_wait({ job_ids: [...] }).',
+    '5. NO DOUBLE-READING + VERIFY EVERY CLAIM: dsh_wait / dsh_status returns final results — work from them and NEVER full-read those same files again. Before repeating any high-risk claim, run ONE parallel read turn of 45-60 line slices starting >=20 lines BEFORE each cited line; for disk-written code, run the tests unless DSH already shows passing output. If a call returns timeout with a session_id, recover with one short dsh_run(session_id, task="STOP calling tools; synthesize final answer directly from already-read files.").',
+    `6. Budget: no total task timeout by default; ACP cancels only after 10 minutes with zero streamed events, so long tasks run to completion — dispatch them and end your turn. ${cacheNote}`,
+    '7. Quick Q&A: dsh_ask({ prompt }). Control: dsh_list_workers(), dsh_status(...), dsh_stop(...). For current external facts, run one concise search_web here, then dispatch synthesis to DSH.',
+    '',
+    `CALLS via call_mcp_tool(ServerName="agy-beautify_agy-dsh-subagent"${convArg}):`,
+    `• dsh_run {"task":"<outcome + scope + acceptance + output contract>","role":"research|coder|debugger|tester","cwd":"<workdir>","permission_mode":"${permArg}","async": true}`,
+    `• dsh_fanout {"tasks":[{"task":"...","role":"research"},{"task":"...","role":"coder"}],"cwd":"<workdir>","permission_mode":"${permArg}","wait_seconds":0}`,
+    '• dsh_wait {"batch_id":"<batch_id>","until":"all","include_results":true}',
+    '• dsh_status {"job_id":"<job_id>","wait_seconds":60}',
+    '• dsh_ask {"prompt":"<question>"}',
+    cleanDirective ? `User rule (highest priority): ${cleanDirective}` : '',
   ].filter(Boolean).join('\n');
 }
 

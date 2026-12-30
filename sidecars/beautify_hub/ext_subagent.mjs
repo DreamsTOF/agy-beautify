@@ -7,7 +7,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { rawFs, withNoAsar } from "./raw_fs.mjs";
-import { getConfigDir } from "./settings.mjs";
+import { getConfigDir, MAX_SUBAGENT_TIMEOUT_SEC } from "./settings.mjs";
 import { isDshAcpInstalled, runDshAcpTurn } from "./dsh_acp.mjs";
 import {
   allocateBatchId,
@@ -147,7 +147,8 @@ const DEFAULT_EXT_SUBAGENT_STATE = {
   allowedModels: [],
   rolePresets: DEFAULT_ROLE_PRESETS,
   permissionMode: "read-only",
-  timeoutSec: 360,
+  timeoutSec: 0,
+  // 0 = unlimited total task time; positive values cap a single task (up to MAX_SUBAGENT_TIMEOUT_SEC)
   maxConcurrent: 2,
   cooldownSec: 2,
   activeConversationId: "",
@@ -328,10 +329,13 @@ function normalizeFanoutTasks(tasks = [], defaults = {}) {
   }
   return { ok: true, tasks: out };
 }
-function computeTimeoutPlan(timeoutSec = 360, permissionMode = "read-only") {
-  const sec = Math.max(20, Math.min(900, Math.round(Number(timeoutSec) || 360)));
-  const totalMs = sec * 1e3;
-  const canAutoFinalize = sec >= 60;
+const ACP_IDLE_TIMEOUT_MS = 6e5;
+function computeTimeoutPlan(timeoutSec = 0, permissionMode = "read-only") {
+  const rawSec = Math.round(Number(timeoutSec) || 0);
+  const unlimited = rawSec <= 0;
+  const sec = unlimited ? 0 : Math.max(20, Math.min(MAX_SUBAGENT_TIMEOUT_SEC, rawSec));
+  const totalMs = unlimited ? 0 : sec * 1e3;
+  const canAutoFinalize = !unlimited && sec >= 60;
   const finalizeReserveMs = canAutoFinalize ? Math.min(65e3, Math.max(4e4, Math.round(totalMs * 0.22))) : 0;
   const softTimeoutMs = canAutoFinalize ? Math.max(2e4, totalMs - finalizeReserveMs) : totalMs;
   const isReadOnly = sanitizePermissionMode(permissionMode, "read-only") === "read-only";
@@ -379,11 +383,10 @@ function buildSubagentPrompt({
   if (includeDiscipline) {
     const safePerm = sanitizePermissionMode(permissionMode, "read-only");
     const isReadOnly = safePerm === "read-only";
-    const stepCap = maxSteps > 0 ? Math.round(maxSteps) : isReadOnly ? 10 : 16;
     const disciplineLines = [
       "[Execution Discipline]",
-      "- Stay strictly within the requested target files/scope. NEVER full-read huge unrelated files (such as test suites, UI bundles, or 3,000+ line sibling files); if you need a caller reference, use targeted grep + a narrow line slice only.",
-      `- Target <= ${stepCap} tool steps total and avoid redundant re-reads. Keep internal thinking crisp and concise \u2014 once the requested facts/code are verified, STOP exploring immediately and output the answer.`,
+      "- Scope: own the whole assigned workstream end to end. When the task assigns modules, directories, files, or a feature, that entire scope is yours to explore, edit, and verify \u2014 size is expected. For a single-fact lookup, use targeted grep + a narrow line slice instead of full-reading unrelated files.",
+      "- Completion: finish only when every acceptance criterion is implemented and verified. Use as many tool steps as the work needs, skip redundant re-reads, keep internal thinking crisp, and return partial results only when genuinely blocked (name the blocker and what remains).",
       "- Anti-False-Positive Guard Check: before claiming ANY bug, security risk, or broken branch, read at least 20 lines BEFORE the target line (and relevant callers) to verify no earlier `if (...) continue/return` or platform guard already prevents the path; state the verified guard check briefly. During security audits, explicitly check shell/command/template interpolation sinks (`bash -c`, `exec`, `eval`, config newline injection)."
     ];
     if (isReadOnly) {
@@ -530,7 +533,7 @@ function sanitizeExtSubagentState(raw) {
     allowedModels,
     rolePresets: sanitizeRolePresets(obj.rolePresets),
     permissionMode: sanitizePermissionMode(obj.permissionMode, "read-only"),
-    timeoutSec: clamp(obj.timeoutSec, 30, 900, 360),
+    timeoutSec: clamp(obj.timeoutSec, 0, MAX_SUBAGENT_TIMEOUT_SEC, 0),
     maxConcurrent: clamp(obj.maxConcurrent, 1, 16, 2),
     cooldownSec: clamp(obj.cooldownSec, 0, 30, 2),
     activeConversationId: typeof obj.activeConversationId === "string" ? obj.activeConversationId.trim().slice(0, 120) : "",
@@ -2396,7 +2399,8 @@ function createExtSubagentManager({
     }
     if (effectiveSessionId) activeSessionIds.add(effectiveSessionId);
     const displayRole = String(role || matchedRole?.name || (fromPanel ? "\u7528\u6237\u7F16\u6392" : "\u4E3B\u6A21\u578B\u6D3E\u53D1")).slice(0, 48);
-    const timeoutPlan = computeTimeoutPlan(Number(timeoutSec) || state.timeoutSec || 360, effPerm);
+    const requestedTimeoutSec = Number(timeoutSec) > 0 ? Number(timeoutSec) : Number(state.timeoutSec) > 0 ? Number(state.timeoutSec) : 0;
+    const timeoutPlan = computeTimeoutPlan(requestedTimeoutSec, effPerm);
     const composedPrompt = effIsPing ? cleanTask : buildSubagentPrompt({
       task: cleanTask,
       roleName: displayRole,
@@ -2767,12 +2771,14 @@ function createExtSubagentManager({
         const ac = new AbortController();
         runningProcs.set(jobId, { abortController: ac, pid: 0, job });
         emitChanged(true);
-        killTimer = setTimeout(() => {
-          if (settled) return;
-          pushJobEvent(job, "error", "\u6267\u884C\u8D85\u65F6\uFF0C\u5DF2\u81EA\u52A8\u4E2D\u6B62", `\u8D85\u8FC7 ${Math.round(effTimeoutMs / 1e3)} \u79D2`);
-          ac.abort(new Error(`\u6267\u884C\u8D85\u65F6\uFF08>${Math.round(effTimeoutMs / 1e3)}s\uFF09`));
-        }, effTimeoutMs + 2e3);
-        killTimer.unref?.();
+        if (effTimeoutMs > 0) {
+          killTimer = setTimeout(() => {
+            if (settled) return;
+            pushJobEvent(job, "error", "\u6267\u884C\u8D85\u65F6\uFF0C\u5DF2\u81EA\u52A8\u4E2D\u6B62", `\u8D85\u8FC7 ${Math.round(effTimeoutMs / 1e3)} \u79D2`);
+            ac.abort(new Error(`\u6267\u884C\u8D85\u65F6\uFF08>${Math.round(effTimeoutMs / 1e3)}s\uFF09`));
+          }, effTimeoutMs + 2e3);
+          killTimer.unref?.();
+        }
         (async () => {
           const apiKey = getApiConnectionKey(matchedApiConn.id, configDir);
           const baseUrl = matchedApiConn.baseUrl;
@@ -2875,7 +2881,8 @@ function createExtSubagentManager({
               dataDir: join(configDir, "dsh-acp"),
               additionalDirectories: Array.isArray(extraDirs) ? extraDirs : [],
               timeoutMs: effTimeoutMs,
-              idleTimeoutMs: Math.max(3e4, Math.min(effTimeoutMs, 18e4)),
+              // 0 = no total timeout; only the idle watchdog below applies
+              idleTimeoutMs: ACP_IDLE_TIMEOUT_MS,
               signal: ac.signal,
               onSessionCreated: (sid) => {
                 if (!sid) return;
@@ -2982,14 +2989,16 @@ function createExtSubagentManager({
         job.pid = child.pid || 0;
         runningProcs.set(jobId, { child, pid: child.pid || 0, job });
         emitChanged(true);
-        killTimer = setTimeout(() => {
-          if (settled) return;
-          const sidHint = job.sessionId ? `\uFF08\u5DF2\u4FDD\u7559 Codex \u4F1A\u8BDD session_id=${job.sessionId}\uFF09` : "";
-          pushJobEvent(job, "error", "\u6267\u884C\u8D85\u65F6\uFF0C\u5DF2\u81EA\u52A8\u4E2D\u6B62", `\u8D85\u8FC7 ${Math.round(effTimeoutMs / 1e3)} \u79D2${sidHint}`);
-          killProcessTree(child.pid);
-          finish("timeout", `Codex CLI \u5B50\u4EE3\u7406\u6267\u884C\u8D85\u65F6\uFF08>${Math.round(effTimeoutMs / 1e3)}s\uFF09${sidHint}`);
-        }, effTimeoutMs);
-        killTimer.unref?.();
+        if (effTimeoutMs > 0) {
+          killTimer = setTimeout(() => {
+            if (settled) return;
+            const sidHint = job.sessionId ? `\uFF08\u5DF2\u4FDD\u7559 Codex \u4F1A\u8BDD session_id=${job.sessionId}\uFF09` : "";
+            pushJobEvent(job, "error", "\u6267\u884C\u8D85\u65F6\uFF0C\u5DF2\u81EA\u52A8\u4E2D\u6B62", `\u8D85\u8FC7 ${Math.round(effTimeoutMs / 1e3)} \u79D2${sidHint}`);
+            killProcessTree(child.pid);
+            finish("timeout", `Codex CLI \u5B50\u4EE3\u7406\u6267\u884C\u8D85\u65F6\uFF08>${Math.round(effTimeoutMs / 1e3)}s\uFF09${sidHint}`);
+          }, effTimeoutMs);
+          killTimer.unref?.();
+        }
         const handleCodexLine = (line) => {
           const ev = parseCodexJsonLine(line);
           if (!ev) return;
@@ -3133,14 +3142,16 @@ function createExtSubagentManager({
         }, timeoutPlan.softTimeoutMs);
         softTimer.unref?.();
       }
-      killTimer = setTimeout(() => {
-        if (settled || finalizing) return;
-        const sidHint = job.sessionId ? `\uFF08\u5DF2\u4FDD\u7559\u70ED\u4F1A\u8BDD session_id=${job.sessionId}\uFF0C\u53EF\u76F4\u63A5\u7EED\u63A5\u8FFD\u95EE\u6C47\u603B\uFF09` : "";
-        pushJobEvent(job, "error", "\u6267\u884C\u8D85\u65F6\uFF0C\u5DF2\u81EA\u52A8\u4E2D\u6B62", `\u8D85\u8FC7 ${Math.round(effTimeoutMs / 1e3)} \u79D2${sidHint}`);
-        killProcessTree(child.pid);
-        finish("timeout", `\u5916\u90E8\u5B50\u4EE3\u7406\u6267\u884C\u8D85\u65F6\uFF08>${Math.round(effTimeoutMs / 1e3)}s\uFF09\uFF0C\u5DF2\u5F3A\u6740\u8FDB\u7A0B\u6811${sidHint}`);
-      }, effTimeoutMs);
-      killTimer.unref?.();
+      if (effTimeoutMs > 0) {
+        killTimer = setTimeout(() => {
+          if (settled || finalizing) return;
+          const sidHint = job.sessionId ? `\uFF08\u5DF2\u4FDD\u7559\u70ED\u4F1A\u8BDD session_id=${job.sessionId}\uFF0C\u53EF\u76F4\u63A5\u7EED\u63A5\u8FFD\u95EE\u6C47\u603B\uFF09` : "";
+          pushJobEvent(job, "error", "\u6267\u884C\u8D85\u65F6\uFF0C\u5DF2\u81EA\u52A8\u4E2D\u6B62", `\u8D85\u8FC7 ${Math.round(effTimeoutMs / 1e3)} \u79D2${sidHint}`);
+          killProcessTree(child.pid);
+          finish("timeout", `\u5916\u90E8\u5B50\u4EE3\u7406\u6267\u884C\u8D85\u65F6\uFF08>${Math.round(effTimeoutMs / 1e3)}s\uFF09\uFF0C\u5DF2\u5F3A\u6740\u8FDB\u7A0B\u6811${sidHint}`);
+        }, effTimeoutMs);
+        killTimer.unref?.();
+      }
       const handleLine = (line) => {
         if (finalizing) return;
         const ev = parseDshJsonLine(line);
@@ -3262,7 +3273,7 @@ function createExtSubagentManager({
     if (isAsync) {
       return { ok: true, async: true, job: formatJobSummary(job) };
     }
-    const effectiveSyncWaitMs = Number(syncWaitMs) > 0 ? Math.min(timeoutPlan.totalMs, Math.round(Number(syncWaitMs))) : 0;
+    const effectiveSyncWaitMs = Number(syncWaitMs) > 0 ? timeoutPlan.totalMs > 0 ? Math.min(timeoutPlan.totalMs, Math.round(Number(syncWaitMs))) : Math.round(Number(syncWaitMs)) : 0;
     const finalSnap = effectiveSyncWaitMs > 0 ? await Promise.race([
       completionPromise,
       new Promise((resolvePromise) => {
@@ -4362,6 +4373,7 @@ function compareConversationBenchmarks({ convA, convB } = {}) {
   };
 }
 export {
+  ACP_IDLE_TIMEOUT_MS,
   AUTO_FINALIZE_PROMPT,
   CODEX_DEFAULT_MODELS,
   DEFAULT_EXT_SUBAGENT_STATE,

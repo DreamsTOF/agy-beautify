@@ -2772,12 +2772,20 @@ test('External CLI Subagent v4: proactive 4-scenario trigger hook, lazy call_mcp
   }
 });
 
-test('External CLI Subagent v4.1: scope/step discipline guardrails, soft-timeout auto-finalize budget & 360s default timeout', () => {
+test('External CLI Subagent v4.2: whole-workstream discipline, unlimited default timeout (0) & optional soft-timeout budget', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-dsh-timeout-'));
   try {
-    // 1. Default timeout raised to 360s across both state & settings
-    assert.equal(DEFAULT_EXT_SUBAGENT_STATE.timeoutSec, 360);
-    assert.equal(DEFAULT_SETTINGS.extSubagentTimeoutSec, 360);
+    // 1. Default timeout is unlimited (0) across both state & settings; explicit positive caps still work
+    assert.equal(DEFAULT_EXT_SUBAGENT_STATE.timeoutSec, 0);
+    assert.equal(DEFAULT_SETTINGS.extSubagentTimeoutSec, 0);
+    const unlimitedPlan = computeTimeoutPlan(0, 'read-only');
+    assert.equal(unlimitedPlan.totalMs, 0);
+    assert.equal(unlimitedPlan.softTimeoutMs, 0);
+    assert.equal(unlimitedPlan.canAutoFinalize, false);
+    assert.equal(unlimitedPlan.maxExplorationSteps, 14);
+    assert.equal(computeTimeoutPlan(-5, 'read-only').totalMs, 0);
+    assert.equal(sanitizeSettings({ extSubagentTimeoutSec: 7200 }).extSubagentTimeoutSec, 3600);
+    assert.equal(sanitizeSettings({ extSubagentTimeoutSec: -5 }).extSubagentTimeoutSec, 0);
 
     // 2. Soft-timeout plan reserves finalization window inside total budget & caps runaway exploration steps
     const roPlan = computeTimeoutPlan(360, 'read-only');
@@ -2803,8 +2811,8 @@ test('External CLI Subagent v4.1: scope/step discipline guardrails, soft-timeout
       isResumedSession: false,
     });
     assert.match(freshPrompt, /\[Execution Discipline\]/);
-    assert.match(freshPrompt, /NEVER full-read huge unrelated files/);
-    assert.match(freshPrompt, /Target <= 10 tool steps/);
+    assert.match(freshPrompt, /own the whole assigned workstream end to end/);
+    assert.match(freshPrompt, /Use as many tool steps as the work needs/);
     assert.ok(freshPrompt.indexOf('[Execution Discipline]') < freshPrompt.indexOf('[Task]'));
 
     const resumedPrompt = buildSubagentPrompt({
@@ -2875,7 +2883,8 @@ test('External CLI Subagent v4.3: 140s safe sync-wait cap, true async 2-way fan-
     updateExtSubagentState({ moduleEnabled: true, globalEnabled: true, permissionMode: 'read-only', maxConcurrent: 2 }, statePath);
     const hRo = processExtSubagentHook({ hookEventName: 'PreInvocation', conversationId: 'conv-v43', cwd: root }, { statePath });
     const sysRo = hRo.injectSteps?.[0]?.systemMessage?.systemMessage || '';
-    assert.match(sysRo, /NEVER ask `dsh_run` to draft\/return full source files as text/);
+    assert.match(sysRo, /read-only: DSH reads, searches, investigates, audits and reports/);
+    assert.doesNotMatch(sysRo, /CREATE\/EDIT all target files directly on disk/);
     assert.match(sysRo, /"async": true/);
     assert.match(sysRo, /VERIFY EVERY CLAIM/);
     assert.match(sysRo, />=20 lines BEFORE/);

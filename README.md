@@ -25,6 +25,7 @@
 - **零轮询原生唤醒**：移植 Powertools 唤醒状态机（`ext_wakeup.mjs` + PreToolUse 所有权绑定）。`dsh_run` / `dsh_fanout` / `dsh_wait` 在后台派发时自动武装唤醒；返回 `wakeArmed: true` 时主模型直接结束本轮，子代理完成后通过 Antigravity `agentapi send-message` 自动唤醒会话（`<SYSTEM_MESSAGE>`），再用 `dsh_wait` 一次性收口；原生推送不可用时返回 `wakeArmed: false` 与回退原因，提示改用有界等待或单个 `schedule` 定时器，禁止紧轮询。可在侧栏关闭该开关。
 - **MCP 工具面**：保留 `dsh_run / dsh_fanout / dsh_wait / dsh_status / dsh_stop / dsh_info`，新增 `dsh_ask`（只读单轮快问）与 `dsh_list_workers`（运行中/最近 worker、批次与唤醒能力）；`dsh_run` 新增 `wait_ms / batch_id / notify_on_complete / wait_only`，`dsh_fanout` / `dsh_wait` 新增 `notify_on_complete`。
 - **钩子与更新器**：`hooks.json` 的 PreToolUse matcher 覆盖全部 `dsh_*` 工具并在调用前记录 owner claim（仅内存外写到配置目录 `wakeup/`，30s TTL）；更新器在存在运行中子代理或待完成唤醒批次时自动暂缓更新。
+- **不限时默认与 Agent 指令化提示词**：单次任务总超时默认 `0`（不限时，侧栏可设 0–3600 秒上限），ACP 仅保留 10 分钟无流式输出看门狗；注入主模型的系统指令改写为面向 Agent 的委派指令，默认鼓励把整块大任务（多文件功能、重构、审计、测试套件）通过 `dsh_run` / `dsh_fanout` 整体交给 DSH，子代理执行纪律同样取消步数上限。
 
 ## v2.3.4 更新说明（外部子代理对话侧栏 / 思维链翻译 #26 / 周额度归因 #27 / 定价与 Fork 去重 #30 / 新建对话重置 #29 / 账号基准线 #28）
 

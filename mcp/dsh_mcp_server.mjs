@@ -615,8 +615,8 @@ async function executeDshMcpTool(name, args = {}, { configDir = getExtSubagentDi
       }
       return { content: [{ type: "text", text: formatCompactJobForLlm(res2.job, configDir, { wake: wake2 }) }], isError: false };
     }
-    const timeoutMs = (Math.max(30, Number(state.timeoutSec) || 360) + 90) * 1e3;
     const waitMs = a.wait_ms !== void 0 ? Math.max(0, Math.min(14e4, Number(a.wait_ms) || 0)) : 0;
+    const timeoutMs = Math.max(6e4, waitMs + 12e4);
     const res = await callViaBridgeOrLocal("/bridge/run", {
       task: a.task,
       cwd: a.cwd || "",

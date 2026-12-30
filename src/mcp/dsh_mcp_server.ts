@@ -638,8 +638,10 @@ export async function executeDshMcpTool(name, args = {}, { configDir = getExtSub
       }
       return { content: [{ type: 'text', text: formatCompactJobForLlm(res.job, configDir, { wake }) }], isError: false };
     }
-    const timeoutMs = (Math.max(30, Number(state.timeoutSec) || 360) + 90) * 1000;
     const waitMs = a.wait_ms !== undefined ? Math.max(0, Math.min(140_000, Number(a.wait_ms) || 0)) : 0;
+    // /bridge/run returns immediately for async dispatches and within syncWaitMs otherwise,
+    // so this HTTP timeout only needs to cover the bounded sync wait plus process startup.
+    const timeoutMs = Math.max(60_000, waitMs + 120_000);
     const res = await callViaBridgeOrLocal('/bridge/run', {
       task: a.task,
       cwd: a.cwd || '',

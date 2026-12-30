@@ -1428,7 +1428,8 @@ async function runOpenAiAgentLoop({
   history.push({ role: "user", content: prompt });
   const tools = isPing ? [] : buildWorkspaceToolDefs(permissionMode);
   const startedAt = Date.now();
-  const hardDeadline = startedAt + totalTimeoutMs;
+  const unlimitedTotal = !(Number(totalTimeoutMs) > 0);
+  const hardDeadline = unlimitedTotal ? Number.POSITIVE_INFINITY : startedAt + totalTimeoutMs;
   let finalText = "";
   let autoFinalized = false;
   let step = 0;
@@ -1439,7 +1440,7 @@ async function runOpenAiAgentLoop({
     if (remainMs <= 2e3) {
       throw new Error(`\u6267\u884C\u8D85\u65F6\uFF08>${Math.round(totalTimeoutMs / 1e3)}s\uFF09`);
     }
-    const needFinalize = !isPing && tools.length > 0 && (turn > maxTurns || turn >= 3 && Date.now() - startedAt >= softTimeoutMs);
+    const needFinalize = !isPing && tools.length > 0 && (turn > maxTurns || Number(softTimeoutMs) > 0 && turn >= 3 && Date.now() - startedAt >= softTimeoutMs);
     if (needFinalize) {
       autoFinalized = true;
       history.push({ role: "user", content: autoFinalizePrompt || "STOP calling tools immediately and output your final summary now." });
@@ -1449,7 +1450,7 @@ async function runOpenAiAgentLoop({
       onPhase?.("thinking", step);
     }
     const turnTools = needFinalize ? [] : tools;
-    const perTurnTimeout = Math.max(15e3, Math.min(12e4, remainMs));
+    const perTurnTimeout = Number.isFinite(remainMs) ? Math.max(15e3, Math.min(12e4, remainMs)) : 12e4;
     let res;
     if (effectiveWire === "responses") {
       res = await callResponsesTurn({

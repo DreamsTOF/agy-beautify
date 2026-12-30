@@ -1801,8 +1801,8 @@ function renderExtSubagent(data) {
   if (pathInp && document.activeElement !== pathInp) pathInp.value = ext.dshCliPath || '';
   const rngTo = document.getElementById('rngExtTimeout');
   const valTo = document.getElementById('valExtTimeout');
-  if (rngTo && document.activeElement !== rngTo) rngTo.value = ext.timeoutSec || 360;
-  if (valTo) valTo.textContent = (ext.timeoutSec || 360) + ' s';
+  if (rngTo && document.activeElement !== rngTo) rngTo.value = ext.timeoutSec || 0;
+  if (valTo) valTo.textContent = Number(ext.timeoutSec) > 0 ? ext.timeoutSec + ' s' : '不限时';
   const keyMsg = document.getElementById('dshKeyMsg');
   if (keyMsg && !keyMsg.dataset.dirty) {
     keyMsg.textContent = det.hasSavedApiKey
@@ -3761,7 +3761,8 @@ const rngExtTimeout = document.getElementById('rngExtTimeout');
 if (rngExtTimeout) {
   rngExtTimeout.oninput = () => {
     const lb = document.getElementById('valExtTimeout');
-    if (lb) lb.textContent = rngExtTimeout.value + ' s';
+    const sec = Number(rngExtTimeout.value) || 0;
+    if (lb) lb.textContent = sec > 0 ? sec + ' s' : '不限时';
   };
   rngExtTimeout.onchange = async () => {
     await post('/api/ext-subagent/config', { extSubagentTimeoutSec: Number(rngExtTimeout.value), conversationId: getExtConvId() });

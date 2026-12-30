@@ -827,6 +827,8 @@ const UI_EN_EXACT = {
   "\u6700\u5927\u5E76\u53D1\u5B50\u4EE3\u7406\u6570": "Max Concurrent Subagents",
   "\u9632\u98CE\u63A7\u9519\u5CF0\u95F4\u9694": "Rate-Limit Stagger Delay",
   "\u5355\u6B21\u4EFB\u52A1\u8D85\u65F6\u4E0A\u9650": "Per-Task Timeout",
+  "\u5355\u6B21\u4EFB\u52A1\u8D85\u65F6\u4E0A\u9650\uFF080 = \u4E0D\u9650\u65F6\uFF09": "Per-Task Timeout (0 = unlimited)",
+  "\u4E0D\u9650\u65F6": "Unlimited",
   "\u{1F3AF} \u624B\u52A8\u6307\u5B9A\u89D2\u8272\u4E0E\u5B50\u6A21\u578B\u76F4\u63A5\u6D3E\u53D1": "\u{1F3AF} Manual Dispatch by Role & Sub-Model",
   "\u6743\u9650\uFF1A\u8DDF\u968F\u4E0A\u9650": "Perm: Ceiling",
   "\u{1F512} \u672C\u6B21\u53EA\u8BFB": "\u{1F512} Read-Only Once",
