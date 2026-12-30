@@ -2405,6 +2405,34 @@ test('External CLI Subagent v2: Desktop free model catalog, dual-orchestration r
   }
 });
 
+test('dsh preset bridge resolves agent/created to undefined so later serial listeners still run', async () => {
+  const source = readFileSync(new URL('./dsh_preset_bridge.mjs', import.meta.url), 'utf8');
+  const code = source.replace('__DSH_PRESET_ID__', JSON.stringify('compact-batching'));
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
+  let onCreated = null;
+  let mounted = false;
+  const fakePresets = {
+    composedPreset: () => undefined,
+    mount: async () => {
+      mounted = true;
+      return { id: 'compact-batching' };
+    },
+  };
+  const child = {
+    get: key => (key === 'agentPresets' ? fakePresets : undefined),
+    on: (name, fn) => {
+      if (name === 'agent/created') onCreated = fn;
+    },
+    logger: { warn() {} },
+  };
+  mod.apply({ inject: (_deps, cb) => cb(child) });
+  assert.equal(typeof onCreated, 'function');
+  const returned = await onCreated({ agent: { ctx: { id: 'agent-scope' } } });
+  assert.equal(mounted, true);
+  // Serial agent/created dispatch treats a non-undefined result as a bail value.
+  assert.equal(returned, undefined);
+});
+
 test('External CLI Subagent: clearing history removes finished jobs across conversations and persists the wipe', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-dsh-clear-'));
   try {

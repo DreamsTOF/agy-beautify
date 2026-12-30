@@ -475,11 +475,41 @@ export async function buildDshLlmOverlay(options: {
       { id: 'tool-registry-ptc', disabled: false },
     );
     if (presetEntry && presetBundle) {
+      // Carry the preset plugin config (e.g. compact-batching's teach/correct) from
+      // its bundle patch, honouring a desktop profile override when present. Without
+      // an explicit config the plugin's config object is never validated, so the
+      // batching lesson/corrections stay disabled.
+      let presetConfig: Record<string, unknown> | undefined;
+      for (const entry of await readBundlePatchRows(dshHome, presetSourceProfile, presetBundle)) {
+        const insertList = Array.isArray(entry.insert) ? entry.insert : null;
+        if (!insertList) continue;
+        for (const row of insertList) {
+          if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+          const patchRow = row as Record<string, unknown>;
+          const rowId = typeof patchRow.id === 'string' ? patchRow.id : '';
+          if (!/compact-batching/i.test(rowId) && patchRow.name !== presetBundle) continue;
+          const baseConfig = stripJsMarkers(patchRow.config);
+          const desktopOverride = rowId ? desktopRows.get(rowId) : undefined;
+          const overrideConfig = desktopOverride ? stripJsMarkers(desktopOverride.config) : undefined;
+          const nonEmpty = (value: unknown): value is Record<string, unknown> =>
+            Boolean(
+              value &&
+                typeof value === 'object' &&
+                !Array.isArray(value) &&
+                Object.keys(value as Record<string, unknown>).length > 0,
+            );
+          const picked = nonEmpty(overrideConfig) ? overrideConfig : nonEmpty(baseConfig) ? baseConfig : undefined;
+          if (picked) presetConfig = picked;
+          break;
+        }
+        if (presetConfig) break;
+      }
       outputRows.push({
         insert: [
           {
             id: presetBundle,
             name: pathToFileURL(presetEntry).href,
+            ...(presetConfig ? { config: presetConfig } : {}),
           },
         ],
       });

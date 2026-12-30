@@ -11,9 +11,17 @@ export function apply(ctx) {
       if (!agent?.ctx || presets.composedPreset(agent.ctx)) return;
       // The headless runner awaits agent/created listeners before composing the
       // first step; awaiting mount here prevents a race with turn/start.
-      return Promise.resolve(presets.mount(agent.ctx, presetId)).catch(err => {
-        child.logger?.warn?.(`[agy-beautify] preset mount failed: ${String(err)}`);
-      });
+      // `agent/created` is a serial event: returning the mount result object would
+      // count as a bail value and skip every later listener (including
+      // dsh-compact-batching's own agent/created hook that delivers its batching
+      // lesson). Resolve to undefined so the serial dispatch continues.
+      return Promise.resolve(presets.mount(agent.ctx, presetId)).then(
+        () => undefined,
+        err => {
+          child.logger?.warn?.(`[agy-beautify] preset mount failed: ${String(err)}`);
+          return undefined;
+        },
+      );
     });
   });
 }

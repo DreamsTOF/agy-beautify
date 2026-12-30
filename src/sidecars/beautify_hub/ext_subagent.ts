@@ -1742,6 +1742,18 @@ export function buildDshOverlayYaml({
       lines.push('- insert:');
       lines.push(`    - id: ${JSON.stringify(presetBundle)}`);
       lines.push(`      name: ${JSON.stringify(pathToFileURL(entry).href)}`);
+      // Explicitly carry teach/correct: without a config object the preset plugin's
+      // schema defaults are never validated, so the batching lesson is skipped.
+      const cbEntry = desktopEntries.find(e => e.id === 'compact-batching');
+      const readBoolFlag = (key, fallback) => {
+        const hit = (cbEntry?.lines || []).find(ln => new RegExp(`^\\s+${key}:\\s*(true|false)\\b`).test(ln));
+        if (!hit) return fallback;
+        return /:\s*true\b/.test(hit);
+      };
+      lines.push('      config:');
+      lines.push(`        teach: ${readBoolFlag('teach', true)}`);
+      lines.push(`        correct: ${readBoolFlag('correct', true)}`);
+      lines.push(`        crossRound: ${readBoolFlag('crossRound', true)}`);
     }
   }
   lines.push('- id: ptc-runtime');

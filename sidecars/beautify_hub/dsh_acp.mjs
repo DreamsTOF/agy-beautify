@@ -26428,11 +26428,33 @@ async function buildDshLlmOverlay(options) {
       { id: "tool-registry-ptc", disabled: false }
     );
     if (presetEntry && presetBundle) {
+      let presetConfig;
+      for (const entry of await readBundlePatchRows(dshHome, presetSourceProfile, presetBundle)) {
+        const insertList = Array.isArray(entry.insert) ? entry.insert : null;
+        if (!insertList) continue;
+        for (const row of insertList) {
+          if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+          const patchRow = row;
+          const rowId = typeof patchRow.id === "string" ? patchRow.id : "";
+          if (!/compact-batching/i.test(rowId) && patchRow.name !== presetBundle) continue;
+          const baseConfig = stripJsMarkers(patchRow.config);
+          const desktopOverride = rowId ? desktopRows.get(rowId) : void 0;
+          const overrideConfig = desktopOverride ? stripJsMarkers(desktopOverride.config) : void 0;
+          const nonEmpty = (value) => Boolean(
+            value && typeof value === "object" && !Array.isArray(value) && Object.keys(value).length > 0
+          );
+          const picked = nonEmpty(overrideConfig) ? overrideConfig : nonEmpty(baseConfig) ? baseConfig : void 0;
+          if (picked) presetConfig = picked;
+          break;
+        }
+        if (presetConfig) break;
+      }
       outputRows.push({
         insert: [
           {
             id: presetBundle,
-            name: pathToFileURL(presetEntry).href
+            name: pathToFileURL(presetEntry).href,
+            ...presetConfig ? { config: presetConfig } : {}
           }
         ]
       });
