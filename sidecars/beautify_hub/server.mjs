@@ -35,6 +35,15 @@ import { createSidebarHtml } from './ui_html.mjs';
 import { createSidebarScript } from './ui_script.mjs';
 import { createPluginUpdater } from './updater.mjs';
 
+function readBuiltUiBundle() {
+  try {
+    const bundlePath = join(dirname(fileURLToPath(import.meta.url)), 'ui-bundle.js');
+    return existsSync(bundlePath) ? readFileSync(bundlePath, 'utf8') : '';
+  } catch {
+    return '';
+  }
+}
+
 function installEpipeGuard(proc = process) {
   const isEpipe = err => err?.code === 'EPIPE';
   for (const stream of [proc.stdout, proc.stderr]) {
@@ -1957,11 +1966,14 @@ if (isMain) {
     const { SidecarApp, Response } = await import('sidecar_sdk');
     const app = new SidecarApp();
     const html = createSidebarHtml();
-    const script = createSidebarScript();
+    const legacyScript = createSidebarScript();
+    const uiBundle = readBuiltUiBundle();
+    const script = uiBundle || legacyScript;
 
     app.page('/', () => html);
     app.page('/ui.html', () => html);
     app.page('/app.js', () => script);
+    app.page('/ui-bundle.js', () => uiBundle || legacyScript);
 
     app.api('/wallpaper', data => {
       const id = String(data?.id || '');

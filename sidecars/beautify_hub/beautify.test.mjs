@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -62,6 +62,46 @@ import {
 } from './ext_providers.mjs';
 import { getConfigDir } from './settings.mjs';
 import { processExtSubagentHook } from '../../hooks/ext_subagent_hook.mjs';
+
+const UI_SRC_DIR = join(import.meta.dirname, '..', '..', 'src', 'ui');
+const PAGE_RUNTIME_SRC_PATH = join(import.meta.dirname, '..', '..', 'src', 'inject', 'page-runtime.ts');
+function collectTextFiles(dir) {
+  const out = [];
+  try {
+    for (const name of readdirSync(dir)) {
+      const full = join(dir, name);
+      const st = statSync(full);
+      if (st.isDirectory()) out.push(collectTextFiles(full));
+      else if (/\.(ts|tsx|js|mjs)$/.test(name)) out.push(readFileSync(full, 'utf8'));
+    }
+  } catch {}
+  return out.join('\n');
+}
+let _uiSourceCache = '';
+function readUiSources() {
+  if (!_uiSourceCache) _uiSourceCache = collectTextFiles(UI_SRC_DIR).replace(/\\"/g, '"');
+  return _uiSourceCache;
+}
+function readLegacyUiSources() {
+  return collectTextFiles(join(UI_SRC_DIR, 'legacy'));
+}
+
+function readLegacyUiHtml() {
+  const raw = readLegacyUiSources();
+  const parts = [];
+  const re = /"((?:[^"\\]|\\.)*)"/g;
+  let m;
+  while ((m = re.exec(raw))) {
+    try { parts.push(JSON.parse('"' + m[1] + '"')); } catch {}
+  }
+  return parts.join('\n');
+}
+function readPageRuntimeSource() {
+  return readFileSync(PAGE_RUNTIME_SRC_PATH, 'utf8');
+}
+function readInjectorSources() {
+  return readFileSync(join(import.meta.dirname, 'injector.mjs'), 'utf8') + '\n' + readPageRuntimeSource();
+}
 
 test('DSH native PTC profile inheritance: desktop defaults, PTC root & preset bridge', () => {
   const fakeDshHome = mkdtempSync(join(tmpdir(), 'agy-dsh-native-'));
@@ -2208,12 +2248,12 @@ test('External CLI Subagent (DeepSeek Harness): state gating, permission ceiling
     }
 
     // 9. Sidecar HTML & JS integrity
-    const html = createSidebarHtml();
-    assert.ok(html.includes('id="tab-subagent"'));
-    assert.ok(html.includes('id="chkExtSessionEnabled"'));
-    assert.ok(html.includes('id="btnExtPing"'));
-    assert.ok(html.includes('id="selExtDefaultModel"'));
-    assert.ok(html.includes('id="segExtRouting"'));
+    const uiSrc = readUiSources();
+    assert.ok(uiSrc.includes('tab-subagent'));
+    assert.ok(uiSrc.includes('id="chkExtSessionEnabled"'));
+    assert.ok(uiSrc.includes('id="btnExtPing"'));
+    assert.ok(uiSrc.includes('id="selExtDefaultModel"'));
+    assert.ok(uiSrc.includes('id="segExtRouting"'));
     assert.doesNotThrow(() => new Function(createSidebarScript()));
     assert.ok(MODULES_CATALOG.some(m => m.id === 'extSubagent' && m.defaultEnabled === false));
   } finally {
@@ -2481,10 +2521,10 @@ test('External CLI Subagent v3: accurate input cache hit math, Ping exclusion, p
     assert.match(h3.injectSteps[0].systemMessage.systemMessage, /BALANCED ORCHESTRATOR/);
 
     // 5. Sidecar HTML & JS still compile cleanly with new orchestration controls
-    const html = createSidebarHtml();
-    assert.ok(html.includes('id="segExtOrchMode"'));
-    assert.ok(html.includes('id="chkExtAutoReuse"'));
-    assert.ok(html.includes('id="txtExtDirective"'));
+    const uiSrc = readUiSources();
+    assert.ok(uiSrc.includes('id="segExtOrchMode"'));
+    assert.ok(uiSrc.includes('id="chkExtAutoReuse"'));
+    assert.ok(uiSrc.includes('id="txtExtDirective"'));
     assert.doesNotThrow(() => new Function(createSidebarScript()));
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -2722,10 +2762,10 @@ test('External CLI Subagent v4: proactive 4-scenario trigger hook, lazy call_mcp
     assert.match(cmp.markdown, /省 72\.0K/);
 
     // 5. Sidecar UI renders attribution card & timeline cleanly
-    const html = createSidebarHtml();
-    assert.ok(html.includes('id="dshAttrCard"'));
-    assert.ok(html.includes('id="btnCopyTaskMonitor"'));
-    assert.ok(html.includes('id="dshAttrTimeline"'));
+    const uiSrc = readUiSources();
+    assert.ok(uiSrc.includes('id="dshAttrCard"'));
+    assert.ok(uiSrc.includes('id="btnCopyTaskMonitor"'));
+    assert.ok(uiSrc.includes('id="dshAttrTimeline"'));
     assert.doesNotThrow(() => new Function(createSidebarScript()));
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -3154,26 +3194,26 @@ test('Module #14 IM Remote Bridge: pbbp2 protobuf codec, fragment assembly, Feis
 
 
 test('Simplified DSH Subagent UI & Module #14 Remote Tab: clean 3-step controls, 3 recipes, folded advanced drawer & valid script', () => {
-  const html = createSidebarHtml();
+  const uiSrc = readUiSources();
   // 7th Remote tab & QR onboarding controls
-  assert.match(html, /data-tab="remote"/);
-  assert.match(html, /id="tab-remote"/);
-  assert.match(html, /id="btnImQrFeishu"/);
-  assert.match(html, /id="btnImQrWecom"/);
-  assert.match(html, /id="imQrStage"/);
-  assert.match(html, /id="imFeishuChatBar"/);
-  assert.match(html, /id="btnImGenPair"/);
-  assert.match(html, /id="btnImSaveFeishu"/);
-  assert.match(html, /id="btnImSaveWecom"/);
-  assert.match(html, /id="btnImSaveWebhook"/);
+  assert.match(uiSrc, /id:\s*'remote'/);
+  assert.match(uiSrc, /tab-remote/);
+  assert.match(uiSrc, /id="btnImQrFeishu"/);
+  assert.match(uiSrc, /id="btnImQrWecom"/);
+  assert.match(uiSrc, /id="imQrStage"/);
+  assert.match(uiSrc, /id="imFeishuChatBar"/);
+  assert.match(uiSrc, /id="btnImGenPair"/);
+  assert.match(uiSrc, /id="btnImSaveFeishu"/);
+  assert.match(uiSrc, /id="btnImSaveWecom"/);
+  assert.match(uiSrc, /id="btnImSaveWebhook"/);
   // Simplified DSH subagent controls
-  assert.match(html, /id="segExtSimpleMode"/);
-  assert.match(html, /data-side-recipe="research"/);
-  assert.match(html, /data-side-recipe="code-test"/);
-  assert.match(html, /data-side-recipe="debug"/);
+  assert.match(uiSrc, /id="segExtSimpleMode"/);
+  assert.match(uiSrc, /data-side-recipe="research"/);
+  assert.match(uiSrc, /data-side-recipe="code-test"/);
+  assert.match(uiSrc, /data-side-recipe="debug"/);
   // Legacy power-user IDs remain intact inside collapsible <details>
-  assert.match(html, /<details[^>]*class="advanced"[\s\S]*id="inpExtQuickTask"/);
-  assert.match(html, /id="dshAttrCard"/);
+  assert.match(uiSrc, /<details[^>]*class="advanced"[\s\S]*id="inpExtQuickTask"/);
+  assert.match(uiSrc, /id="dshAttrCard"/);
   // Generated UI script parses cleanly with zero syntax errors
   const script = createSidebarScript();
   assert.doesNotThrow(() => new Function(script));
@@ -3378,11 +3418,11 @@ test('IM remote bridge: awaitPromise CDP fix, silent background pinning (/list /
   assert.match(injSrc, /triggerCompact\(\{ auto: false \}\)[\s\S]{0,120}awaitPromise:\s*true/);
 
   // 2. Remote tab UI includes live active target conversation banner & unlock button
-  const html = createSidebarHtml();
-  assert.match(html, /id="imTargetConvBar"/);
-  assert.match(html, /id="imTargetConvTitle"/);
-  assert.match(html, /id="imTargetConvMeta"/);
-  assert.match(html, /id="btnImUnpinConv"/);
+  const uiSrc = readUiSources();
+  assert.match(uiSrc, /id="imTargetConvBar"/);
+  assert.match(uiSrc, /id="imTargetConvTitle"/);
+  assert.match(uiSrc, /id="imTargetConvMeta"/);
+  assert.match(uiSrc, /id="btnImUnpinConv"/);
 
   // 3. Silent background routing (/list, /use without switching desktop, bare /new, /open, /use auto, pin-filtered pushes)
   const root = mkdtempSync(join(tmpdir(), 'agy-im-conv-'));
@@ -3729,7 +3769,7 @@ test('IM completion gate blocks premature notifications across background tasks,
     db.close();
 
     // 9) Static verification of injector & server guards (no TDZ api call before declaration, no conv-switch false trigger, approval block, consecutive-idle debounce)
-    const injSrc = readFileSync(join(import.meta.dirname, 'injector.mjs'), 'utf8');
+    const injSrc = readPageRuntimeSource();
     assert.match(injSrc, /let lastObservedConvId = null;/);
     assert.match(injSrc, /if \(curConvIdNow !== lastObservedConvId\)/);
     assert.match(injSrc, /if \(snap\.busy \|\| snap\.waitingApproval\) return;/);
@@ -4133,7 +4173,7 @@ test('Expanded zh-CN i18n dictionary covers Antigravity 2.37+ panels, case-insen
   assert.equal(translateUiText('Install Firebase', { isAttr: true }), '安装 Firebase');
 
   // Verify injector.mjs splits text vs attribute skip selectors so input placeholders are translated
-  const injSrc = readFileSync(join(import.meta.dirname, 'injector.mjs'), 'utf8');
+  const injSrc = readPageRuntimeSource();
   assert.match(injSrc, /const i18nTextSkipSelector =/);
   assert.match(injSrc, /const i18nAttrSkipSelector =/);
   assert.ok(!/i18nAttrSkipSelector\s*=[^\n]*\binput\b/.test(injSrc), 'i18nAttrSkipSelector must NOT skip input/textarea placeholders');
@@ -4450,8 +4490,7 @@ test('office preview selectors stay compatible when autoChinese translates File 
   assert.equal(fvZh, '文件查看器');
   assert.equal(crumbsZh, '文件路径导航');
 
-  const injPath = new URL('./injector.mjs', import.meta.url);
-  const injSrc = readFileSync(injPath, 'utf8');
+  const injSrc = readPageRuntimeSource();
 
   // syncOfficePreviews must match both English and autoChinese-translated File Viewer aria-label
   assert.match(
@@ -4533,7 +4572,7 @@ test('CDP port discovery recovers live Antigravity ports even if DevToolsActiveP
 
 test('Antigravity v2.40.0 compatibility: official version target, HTTP+HTTPS hub origins, data-selected CSS, model effort tiers & i18n coverage', async () => {
   assert.equal(TESTED_OFFICIAL_VERSION, '2.40.0');
-  const injSrc = readFileSync(new URL('./injector.mjs', import.meta.url), 'utf8');
+  const injSrc = readInjectorSources();
   assert.match(injSrc, /\[data-testid="conversation-row-sidebar"\]\[data-selected="true"\]/);
   assert.match(injSrc, /MODEL_ID_TIER_RE/);
   assert.match(injSrc, /hasExplicitCdpSource/);
@@ -4682,7 +4721,7 @@ test('Issue #15 regression: bottom-capsule popovers clamp to chat column / right
   });
   assert.ok(studioLayout.left + 342 <= 570);
 
-  const injSrc = readFileSync(new URL('./injector.mjs', import.meta.url), 'utf8');
+  const injSrc = readInjectorSources();
   assert.match(injSrc, /ResizeObserver/);
   assert.match(injSrc, /repositionOpenPopovers/);
   assert.match(injSrc, /\.dsh-win\[data-narrow\]/);
@@ -4700,12 +4739,12 @@ test('Issue #18: official English UI language option (auto / zh-CN / en) persist
   assert.equal(resolveUiLanguage({ uiLanguage: 'zh-CN', autoChinese: false }), 'zh-CN');
 
   // 2. Sidecar HTML includes language controls (#hdrLangBtn & #segUiLang) and 100% of visible HTML segments translate cleanly
-  const rawHtml = createSidebarHtml();
-  assert.match(rawHtml, /id="hdrLangBtn"/);
-  assert.match(rawHtml, /id="segUiLang"/);
-  assert.match(rawHtml, /data-uilang="en"/);
+  const uiSrc = readUiSources();
+  assert.match(uiSrc, /id="hdrLangBtn"/);
+  assert.match(uiSrc, /id="segUiLang"/);
+  assert.match(uiSrc, /data-uilang="en"/);
 
-  const cleanHtml = rawHtml
+  const cleanHtml = readLegacyUiHtml()
     .replace(/<style[\s\S]*?<\/style>/gi, '\n')
     .replace(/<script[\s\S]*?<\/script>/gi, '\n')
     .replace(/<(code|pre)\b[^>]*>[\s\S]*?<\/\1>/gi, '\n')
@@ -4770,13 +4809,14 @@ test('GPT-6.3 Astra presets, default-off No-TUN fallback, layered UI, and confli
   assert.equal(openrouterPreset?.sampleModel, 'openai/gpt-6.3-astra');
 
   // 2. Sidecar UI is layered cleanly with Settings tab, shortcut-only repair, and collapsed No-TUN drawer
-  const html = createSidebarHtml();
-  assert.match(html, /data-tab="ui">设置</);
-  assert.match(html, /id="btnTabRepairCdpOnly"/);
-  assert.match(html, /id="btnTabRepairCdpRestart"/);
-  assert.match(html, /<details class="advanced" id="noTunDrawer">/);
+  const uiSrc = readUiSources();
+  assert.match(uiSrc, /id:\s*'ui'/);
+  assert.match(uiSrc, /设置/);
+  assert.match(uiSrc, /id="btnTabRepairCdpOnly"/);
+  assert.match(uiSrc, /id="btnTabRepairCdpRestart"/);
+  assert.match(uiSrc, /<details class="advanced" id="noTunDrawer">/);
   for (const id of ['wpDropzone', 'ctxCached', 'modelUsageList', 'segCapsule', 'cliProxyBox', 'dshStatConvRuns', 'chkImNotifyDone', 'revealDetectCodePaths']) {
-    assert.ok(html.includes(`id="${id}"`) || html.includes(`data-setting="${id}"`), `Missing layered control: ${id}`);
+    assert.ok(uiSrc.includes(`id="${id}"`) || uiSrc.includes(`data-setting="${id}"`), `Missing layered control: ${id}`);
   }
   const script = createSidebarScript();
   assert.doesNotThrow(() => new Function(script));
@@ -5106,7 +5146,7 @@ test('Conversational Subagent Sidebar, unified branding, thinking strength & mai
   assert.equal(tightSplit.isNarrow, true);
 
   // 4. Unified branding, slim popover, minimalist WeChat-style sidebar, custom upward pickers, select contrast & i18n
-  const injSrc = readFileSync(new URL('./injector.mjs', import.meta.url), 'utf8');
+  const injSrc = readInjectorSources();
   assert.match(injSrc, /#agy-beautify-subagent-chat-host/);
   assert.match(injSrc, /class="wx-sidebar"/);
   assert.match(injSrc, /class="chat-launch-card"/);
@@ -5121,10 +5161,11 @@ test('Conversational Subagent Sidebar, unified branding, thinking strength & mai
   assert.doesNotMatch(injSrc, /id="dshQuickInp"/);
   assert.doesNotMatch(injSrc, /id="wxModelSel"/);
 
+  const uiSrc = readUiSources();
+  assert.match(uiSrc, /🤖 外部子代理协作/);
+  assert.match(uiSrc, /💬 外部子代理对话记录/);
+  assert.match(uiSrc, /id="selExtReasoningEffort"/);
   const html = createSidebarHtml();
-  assert.match(html, /🤖 外部子代理协作/);
-  assert.match(html, /💬 外部子代理对话记录/);
-  assert.match(html, /id="selExtReasoningEffort"/);
   assert.match(html, /--agy-select-bg/);
   assert.match(html, /\.dsh-select option,\s*\.dsh-select optgroup/);
   assert.doesNotThrow(() => new Function(createSidebarScript()));
@@ -5422,9 +5463,9 @@ test('Smart-Matrix orchestration mode: settings, UI button, English i18n desc, P
   const sanitized = sanitizeSettings({ extSubagentOrchestrationMode: 'smart-matrix' });
   assert.equal(sanitized.extSubagentOrchestrationMode, 'smart-matrix');
 
-  const html = createSidebarHtml();
-  assert.match(html, /data-omode="smart-matrix"/);
-  assert.match(html, /🧭 派单矩阵/);
+  const uiSrc = readUiSources();
+  assert.match(uiSrc, /data-omode="smart-matrix"/);
+  assert.match(uiSrc, /🧭 派单矩阵/);
 
   // Verify English i18n covers button, name, shortName, and #dshOrchModeDesc text
   const smartMeta = ORCHESTRATION_MODES.find(m => m.id === 'smart-matrix');
@@ -5753,15 +5794,15 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
     assert.match(metrics.activity.thoughtText, /END_MARKER_FULL_THOUGHT/);
 
     // 6. Sidebar UI HTML & JS syntax and controls
-    const html = createSidebarHtml();
-    assert.match(html, /id="cardThoughtTranslate"/);
-    assert.match(html, /id="segThoughtTrMode"/);
-    assert.match(html, /id="segThoughtTrView"/);
-    assert.match(html, /id="btnThoughtTrFetchModels"/);
-    assert.match(html, /id="selThoughtTrMtProvider"/);
-    assert.match(html, /data-trstyle="faithful"/);
-    assert.match(html, /<option value="auto">跟随界面语言/);
-    assert.match(html, /id="selThoughtTrModelList"/);
+    const uiSrc = readUiSources();
+    assert.match(uiSrc, /id="cardThoughtTranslate"/);
+    assert.match(uiSrc, /id="segThoughtTrMode"/);
+    assert.match(uiSrc, /id="segThoughtTrView"/);
+    assert.match(uiSrc, /id="btnThoughtTrFetchModels"/);
+    assert.match(uiSrc, /id="selThoughtTrMtProvider"/);
+    assert.match(uiSrc, /data-trstyle="faithful"/);
+    assert.match(uiSrc, /<option value="auto">跟随界面语言/);
+    assert.match(uiSrc, /id="selThoughtTrModelList"/);
     assert.doesNotThrow(() => new Function(createSidebarScript()));
 
     // 7. listModels strips Gemini `models/` prefix and filters non-chat image/tts/embedding models
@@ -5867,7 +5908,7 @@ test('Live Thought Chain dual-mode translator: full thought (>600 chars), code m
     assert.equal(s2.thoughtTranslateStreamPolicy, 'settled');
     assert.equal(s2.thoughtTranslateKeepAfterDone, false);
     assert.equal(s2.thoughtTranslateAiDisableThinking, false);
-    assert.match(html, /id="segThoughtTrScope"/);
+    assert.match(uiSrc, /id="segThoughtTrScope"/);
     assert.ok(Array.isArray(metrics.activity.thoughtSteps));
     assert.equal(metrics.activity.thoughtSteps.length, 1);
     assert.ok(metrics.activity.turnKey.length > 0);

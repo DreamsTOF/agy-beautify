@@ -244,6 +244,17 @@ bash install.sh
 2. Run `install.ps1` (Windows) or `install.sh` (macOS / Linux); it installs into the Antigravity plugins directory and verifies `plugin.json`.
 3. Enable **AGY Beautify** in Antigravity's **Customizations / Plugins** panel and customize your modules in the Welcome Wizard.
 
+## Development build (TypeScript + React)
+
+Source lives under `src/` and the committed runtime artifacts (`*.mjs`, `ui-bundle.js`, `inject-bundle.mjs`) are built with esbuild. Users installing from the release/zip do **not** need Node or `npm install`.
+
+```bash
+npm install          # devDependencies only (esbuild, typescript, react/react-dom + types)
+npm run build        # node modules -> *.mjs, sidebar -> ui-bundle.js, injector -> inject-bundle.mjs
+npm run check        # tsc --noEmit
+npm test             # node --test (2 pre-existing environment-specific cases may fail on Windows short paths / non-macOS)
+```
+
 ## Tests
 
 ```bash

@@ -8,7 +8,10 @@
     "node": ">=22.13"
   },
   "scripts": {
-    "build": "node scripts/build.mjs",
+    "build": "node scripts/build.mjs && node scripts/build-ui.mjs && node scripts/build-inject.mjs",
+    "build:node": "node scripts/build.mjs",
+    "build:ui": "node scripts/build-ui.mjs",
+    "build:inject": "node scripts/build-inject.mjs",
     "check": "tsc --noEmit",
     "test": "node --test sidecars/beautify_hub/beautify.test.mjs",
     "verify": "npm run build && npm run check && npm test"
