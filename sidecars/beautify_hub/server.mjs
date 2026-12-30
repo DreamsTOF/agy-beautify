@@ -2382,7 +2382,9 @@ if (isMain) {
 
     app.api('/api/ext-subagent/clear', data => {
       const { convId, strict } = resolveLiveConv(data?.conversationId || '');
-      extSubagent.clearFinishedJobs(convId);
+      // The sidebar log lists recentJobs across conversations, so "清空历史" clears
+      // every finished job instead of only the active conversation's entries.
+      extSubagent.clearFinishedJobs('');
       return {
         ok: true,
         extSubagent: extSubagent.getSnapshot(convId, { strictConversation: strict }),

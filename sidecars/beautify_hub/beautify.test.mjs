@@ -2405,6 +2405,28 @@ test('External CLI Subagent v2: Desktop free model catalog, dual-orchestration r
   }
 });
 
+test('External CLI Subagent: clearing history removes finished jobs across conversations and persists the wipe', () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-dsh-clear-'));
+  try {
+    const histPath = join(root, 'dsh-jobs-history.json');
+    writeFileSync(
+      histPath,
+      JSON.stringify([
+        { jobId: 'dsh-a', conversationId: 'conv-a', role: 'research', status: 'completed', startedAt: 2, endedAt: 3 },
+        { jobId: 'dsh-b', conversationId: 'conv-b', role: 'coder', status: 'failed', startedAt: 1, endedAt: 2 },
+      ]),
+      'utf8',
+    );
+    const mgr = createExtSubagentManager({ configDir: root });
+    assert.deepEqual(mgr.getSnapshot('conv-a').recentJobs.map(j => j.jobId).sort(), ['dsh-a', 'dsh-b']);
+    mgr.clearFinishedJobs('');
+    assert.deepEqual(mgr.getSnapshot('conv-a').recentJobs, []);
+    assert.deepEqual(JSON.parse(readFileSync(histPath, 'utf8')), []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('External CLI Subagent v3: accurate input cache hit math, Ping exclusion, prefix-stable prompt & orchestration modes', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-dsh-cache-'));
   try {

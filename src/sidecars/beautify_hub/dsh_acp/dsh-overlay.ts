@@ -2,10 +2,11 @@
 // sandbox-policy overlay (extra writable roots), and permission mapping.
 // Ported from agent-commander/src/server/config/dsh-overlay.ts (DSH-only subset).
 import { createHash } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import yaml from 'js-yaml';
 
 export interface DshOverlayResult {
@@ -184,6 +185,39 @@ export function resolveDshTargetProfile(args: readonly string[]): string {
   return 'acp';
 }
 
+const TARGET_AGENT_ROW_IDS = new Set(['agent-default-model', 'agent-preset-registry']);
+
+function resolveSiblingBundleEntry(dshHome: string, profile: string, bundle: string): string {
+  const pkgDir = path.join(dshHome, 'profiles', profile, 'node_modules', ...bundle.split('/'));
+  const candidates = [path.join(pkgDir, 'index.js'), path.join(pkgDir, 'lib', 'index.js')];
+  try {
+    const pkgPath = path.join(pkgDir, 'package.json');
+    if (existsSync(pkgPath)) {
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { main?: unknown; exports?: unknown };
+      const exportsField = pkg.exports;
+      const dotExport =
+        typeof exportsField === 'string'
+          ? exportsField
+          : exportsField && typeof exportsField === 'object' && !Array.isArray(exportsField)
+            ? (exportsField as Record<string, unknown>)['.']
+            : undefined;
+      const rootExport =
+        typeof dotExport === 'string'
+          ? dotExport
+          : dotExport && typeof dotExport === 'object' && !Array.isArray(dotExport)
+            ? (dotExport as Record<string, unknown>).default
+            : undefined;
+      for (const rel of [pkg.main, rootExport]) {
+        if (typeof rel === 'string' && rel.trim()) candidates.push(path.resolve(pkgDir, rel.trim()));
+      }
+    }
+  } catch {}
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return '';
+}
+
 export async function buildDshLlmOverlay(options: {
   dataDir: string;
   dshHome?: string;
@@ -202,12 +236,31 @@ export async function buildDshLlmOverlay(options: {
   let hasPiAi = false;
 
   const latestOtherRows = new Map<string, Record<string, unknown>>();
+  const agentRows = new Map<string, Record<string, unknown>>();
+  const profileBundles = new Map<string, string[]>();
+  const presetProfiles = new Set<string>();
   const sourceProfiles: string[] = [];
 
   for (const profile of SIBLING_PROFILES) {
     if (profile.toLowerCase() === targetProfile) continue;
     const patchPath = path.join(dshHome, 'profiles', profile, 'cordis.patch.yml');
     if (!existsSync(patchPath)) continue;
+
+    try {
+      const pkgPath = path.join(dshHome, 'profiles', profile, 'package.json');
+      if (existsSync(pkgPath)) {
+        const pkg = JSON.parse(await readFile(pkgPath, 'utf8')) as {
+          dsh?: { profile?: { bundles?: unknown } };
+        };
+        const bundles = pkg?.dsh?.profile?.bundles;
+        if (Array.isArray(bundles)) {
+          profileBundles.set(
+            profile,
+            bundles.filter((bundle): bundle is string => typeof bundle === 'string' && bundle.trim().length > 0),
+          );
+        }
+      }
+    } catch {}
 
     let parsed: unknown;
     try {
@@ -229,6 +282,32 @@ export async function buildDshLlmOverlay(options: {
       if (!rawRow || typeof rawRow !== 'object') continue;
       const row = rawRow as Record<string, unknown>;
       const id = typeof row.id === 'string' ? row.id : '';
+      if (TARGET_AGENT_ROW_IDS.has(id)) {
+        const cleanedAgentConfig = stripJsMarkers(row.config);
+        if (
+          cleanedAgentConfig &&
+          typeof cleanedAgentConfig === 'object' &&
+          !Array.isArray(cleanedAgentConfig) &&
+          Object.keys(cleanedAgentConfig as Record<string, unknown>).length > 0
+        ) {
+          // Prefer the desktop profile's agent rows; other siblings (e.g. web) may
+          // carry stale or partial copies (such as a truncated provider id).
+          const replaceAgentRow = !agentRows.has(id) || profile === 'desktop';
+          if (replaceAgentRow) {
+            agentRows.set(id, {
+              id,
+              ...(typeof row.name === 'string' && row.name ? { name: row.name } : {}),
+              config: cleanedAgentConfig,
+            });
+            if (id === 'agent-preset-registry') {
+              presetProfiles.clear();
+              presetProfiles.add(profile);
+            }
+            profileContributed = true;
+          }
+        }
+        continue;
+      }
       if (!TARGET_LLM_ROW_IDS.has(id)) continue;
 
       const cleanedConfig = stripJsMarkers(row.config);
@@ -291,6 +370,82 @@ export async function buildDshLlmOverlay(options: {
     const row = latestOtherRows.get(rowId);
     if (row) {
       outputRows.push(row);
+    }
+  }
+
+  const isAcpTarget = targetProfile === 'acp';
+  const defaultModelRow = agentRows.get('agent-default-model');
+  if (defaultModelRow) outputRows.push(defaultModelRow);
+  const defaultModelConfig =
+    defaultModelRow && defaultModelRow.config && typeof defaultModelRow.config === 'object'
+      ? (defaultModelRow.config as Record<string, unknown>)
+      : undefined;
+  const defaultProvider = typeof defaultModelConfig?.provider === 'string' ? defaultModelConfig.provider.trim() : '';
+  const defaultModel = typeof defaultModelConfig?.model === 'string' ? defaultModelConfig.model.trim() : '';
+  const defaultProviderAvailable =
+    providerIds.includes(defaultProvider) ||
+    defaultProvider === 'deepseek-account' ||
+    defaultProvider === 'deepseek-official';
+  if (isAcpTarget && defaultProvider && defaultModel && defaultProviderAvailable) {
+    // The ACP plugin passes its own row config as each new agent's default route;
+    // align it with the desktop profile so a session never falls back to the
+    // keyless deepseek-official route when the client omits a model choice.
+    outputRows.push({ id: 'acp', config: { provider: defaultProvider, model: defaultModel } });
+  }
+
+  const presetRegistryRow = agentRows.get('agent-preset-registry');
+  if (presetRegistryRow) {
+    outputRows.push(isAcpTarget ? { ...presetRegistryRow, disabled: false } : presetRegistryRow);
+  }
+  const presetRegistryConfig =
+    presetRegistryRow && presetRegistryRow.config && typeof presetRegistryRow.config === 'object'
+      ? (presetRegistryRow.config as Record<string, unknown>)
+      : undefined;
+  const selectedPreset =
+    typeof presetRegistryConfig?.selectedDefault === 'string' ? presetRegistryConfig.selectedDefault.trim() : '';
+
+  if (isAcpTarget && selectedPreset && /^[a-zA-Z0-9._-]+$/.test(selectedPreset)) {
+    const presetSourceProfile =
+      ['desktop', ...[...presetProfiles].filter((p) => p !== 'desktop')].find((p) => presetProfiles.has(p)) ?? '';
+    const presetBundle = (profileBundles.get(presetSourceProfile) ?? []).find((bundle) =>
+      /compact-batching|ptc/i.test(bundle),
+    );
+    const presetEntry = presetBundle
+      ? resolveSiblingBundleEntry(dshHome, presetSourceProfile, presetBundle)
+      : '';
+    outputRows.push(
+      { id: 'ptc-runtime', config: { timeoutMs: 2147483647, maxTimeoutMs: 2147483647 } },
+      { id: 'tool-registry-native', disabled: true },
+      { id: 'tool-registry-ptc', disabled: false },
+    );
+    if (presetEntry && presetBundle) {
+      outputRows.push({
+        insert: [
+          {
+            id: presetBundle,
+            name: pathToFileURL(presetEntry).href,
+          },
+        ],
+      });
+    }
+    try {
+      const bridgeSrc = await readFile(new URL('./dsh_preset_bridge.mjs', import.meta.url), 'utf8');
+      const bridgePath = path.join(options.dataDir, 'dsh-preset-bridge.mjs');
+      await atomicWriteText(bridgePath, bridgeSrc.replace('__DSH_PRESET_ID__', JSON.stringify(selectedPreset)));
+      outputRows.push({
+        insert: [
+          {
+            id: 'agy-dsh-preset-bridge',
+            name: pathToFileURL(bridgePath).href,
+          },
+        ],
+      });
+    } catch (error) {
+      process.stderr.write(
+        `[agy-beautify] Failed to prepare DSH preset bridge: ${
+          error instanceof Error ? error.message : String(error)
+        }\n`,
+      );
     }
   }
 

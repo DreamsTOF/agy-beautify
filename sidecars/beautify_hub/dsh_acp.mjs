@@ -23448,16 +23448,17 @@ var legacyClientNotificationMethods = /* @__PURE__ */ new Set([
 
 // src/sidecars/beautify_hub/dsh_acp/acp-client.ts
 import { spawn } from "node:child_process";
-import { accessSync, constants as fsConstants, existsSync as existsSync2, readFileSync, statSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync as existsSync2, readFileSync as readFileSync2, statSync } from "node:fs";
 import path2 from "node:path";
 import { Readable, Writable } from "node:stream";
 
 // src/sidecars/beautify_hub/dsh_acp/dsh-overlay.ts
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 // node_modules/js-yaml/dist/js-yaml.mjs
 function isNothing(subject) {
@@ -26212,6 +26213,28 @@ function resolveDshTargetProfile(args) {
   }
   return "acp";
 }
+var TARGET_AGENT_ROW_IDS = /* @__PURE__ */ new Set(["agent-default-model", "agent-preset-registry"]);
+function resolveSiblingBundleEntry(dshHome, profile, bundle) {
+  const pkgDir = path.join(dshHome, "profiles", profile, "node_modules", ...bundle.split("/"));
+  const candidates = [path.join(pkgDir, "index.js"), path.join(pkgDir, "lib", "index.js")];
+  try {
+    const pkgPath = path.join(pkgDir, "package.json");
+    if (existsSync(pkgPath)) {
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8"));
+      const exportsField = pkg.exports;
+      const dotExport = typeof exportsField === "string" ? exportsField : exportsField && typeof exportsField === "object" && !Array.isArray(exportsField) ? exportsField["."] : void 0;
+      const rootExport = typeof dotExport === "string" ? dotExport : dotExport && typeof dotExport === "object" && !Array.isArray(dotExport) ? dotExport.default : void 0;
+      for (const rel of [pkg.main, rootExport]) {
+        if (typeof rel === "string" && rel.trim()) candidates.push(path.resolve(pkgDir, rel.trim()));
+      }
+    }
+  } catch {
+  }
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return "";
+}
 async function buildDshLlmOverlay(options) {
   const dshHome = path.resolve(
     options.dshHome ?? (process.env.DSH_HOME && process.env.DSH_HOME.trim() ? process.env.DSH_HOME.trim() : path.join(os.homedir(), ".dsh"))
@@ -26221,11 +26244,28 @@ async function buildDshLlmOverlay(options) {
   let piAiRowName = "@deepseek-ai/dsh-llm-pi-ai";
   let hasPiAi = false;
   const latestOtherRows = /* @__PURE__ */ new Map();
+  const agentRows = /* @__PURE__ */ new Map();
+  const profileBundles = /* @__PURE__ */ new Map();
+  const presetProfiles = /* @__PURE__ */ new Set();
   const sourceProfiles = [];
   for (const profile of SIBLING_PROFILES) {
     if (profile.toLowerCase() === targetProfile) continue;
     const patchPath = path.join(dshHome, "profiles", profile, "cordis.patch.yml");
     if (!existsSync(patchPath)) continue;
+    try {
+      const pkgPath = path.join(dshHome, "profiles", profile, "package.json");
+      if (existsSync(pkgPath)) {
+        const pkg = JSON.parse(await readFile(pkgPath, "utf8"));
+        const bundles = pkg?.dsh?.profile?.bundles;
+        if (Array.isArray(bundles)) {
+          profileBundles.set(
+            profile,
+            bundles.filter((bundle) => typeof bundle === "string" && bundle.trim().length > 0)
+          );
+        }
+      }
+    } catch {
+    }
     let parsed;
     try {
       const content = await readFile(patchPath, "utf8");
@@ -26243,6 +26283,25 @@ async function buildDshLlmOverlay(options) {
       if (!rawRow || typeof rawRow !== "object") continue;
       const row = rawRow;
       const id = typeof row.id === "string" ? row.id : "";
+      if (TARGET_AGENT_ROW_IDS.has(id)) {
+        const cleanedAgentConfig = stripJsMarkers(row.config);
+        if (cleanedAgentConfig && typeof cleanedAgentConfig === "object" && !Array.isArray(cleanedAgentConfig) && Object.keys(cleanedAgentConfig).length > 0) {
+          const replaceAgentRow = !agentRows.has(id) || profile === "desktop";
+          if (replaceAgentRow) {
+            agentRows.set(id, {
+              id,
+              ...typeof row.name === "string" && row.name ? { name: row.name } : {},
+              config: cleanedAgentConfig
+            });
+            if (id === "agent-preset-registry") {
+              presetProfiles.clear();
+              presetProfiles.add(profile);
+            }
+            profileContributed = true;
+          }
+        }
+        continue;
+      }
       if (!TARGET_LLM_ROW_IDS.has(id)) continue;
       const cleanedConfig = stripJsMarkers(row.config);
       if (!cleanedConfig || typeof cleanedConfig !== "object" || Array.isArray(cleanedConfig) || Object.keys(cleanedConfig).length === 0) {
@@ -26294,6 +26353,62 @@ async function buildDshLlmOverlay(options) {
     const row = latestOtherRows.get(rowId);
     if (row) {
       outputRows.push(row);
+    }
+  }
+  const isAcpTarget = targetProfile === "acp";
+  const defaultModelRow = agentRows.get("agent-default-model");
+  if (defaultModelRow) outputRows.push(defaultModelRow);
+  const defaultModelConfig = defaultModelRow && defaultModelRow.config && typeof defaultModelRow.config === "object" ? defaultModelRow.config : void 0;
+  const defaultProvider = typeof defaultModelConfig?.provider === "string" ? defaultModelConfig.provider.trim() : "";
+  const defaultModel = typeof defaultModelConfig?.model === "string" ? defaultModelConfig.model.trim() : "";
+  const defaultProviderAvailable = providerIds.includes(defaultProvider) || defaultProvider === "deepseek-account" || defaultProvider === "deepseek-official";
+  if (isAcpTarget && defaultProvider && defaultModel && defaultProviderAvailable) {
+    outputRows.push({ id: "acp", config: { provider: defaultProvider, model: defaultModel } });
+  }
+  const presetRegistryRow = agentRows.get("agent-preset-registry");
+  if (presetRegistryRow) {
+    outputRows.push(isAcpTarget ? { ...presetRegistryRow, disabled: false } : presetRegistryRow);
+  }
+  const presetRegistryConfig = presetRegistryRow && presetRegistryRow.config && typeof presetRegistryRow.config === "object" ? presetRegistryRow.config : void 0;
+  const selectedPreset = typeof presetRegistryConfig?.selectedDefault === "string" ? presetRegistryConfig.selectedDefault.trim() : "";
+  if (isAcpTarget && selectedPreset && /^[a-zA-Z0-9._-]+$/.test(selectedPreset)) {
+    const presetSourceProfile = ["desktop", ...[...presetProfiles].filter((p) => p !== "desktop")].find((p) => presetProfiles.has(p)) ?? "";
+    const presetBundle = (profileBundles.get(presetSourceProfile) ?? []).find(
+      (bundle) => /compact-batching|ptc/i.test(bundle)
+    );
+    const presetEntry = presetBundle ? resolveSiblingBundleEntry(dshHome, presetSourceProfile, presetBundle) : "";
+    outputRows.push(
+      { id: "ptc-runtime", config: { timeoutMs: 2147483647, maxTimeoutMs: 2147483647 } },
+      { id: "tool-registry-native", disabled: true },
+      { id: "tool-registry-ptc", disabled: false }
+    );
+    if (presetEntry && presetBundle) {
+      outputRows.push({
+        insert: [
+          {
+            id: presetBundle,
+            name: pathToFileURL(presetEntry).href
+          }
+        ]
+      });
+    }
+    try {
+      const bridgeSrc = await readFile(new URL("./dsh_preset_bridge.mjs", import.meta.url), "utf8");
+      const bridgePath = path.join(options.dataDir, "dsh-preset-bridge.mjs");
+      await atomicWriteText(bridgePath, bridgeSrc.replace("__DSH_PRESET_ID__", JSON.stringify(selectedPreset)));
+      outputRows.push({
+        insert: [
+          {
+            id: "agy-dsh-preset-bridge",
+            name: pathToFileURL(bridgePath).href
+          }
+        ]
+      });
+    } catch (error62) {
+      process.stderr.write(
+        `[agy-beautify] Failed to prepare DSH preset bridge: ${error62 instanceof Error ? error62.message : String(error62)}
+`
+      );
     }
   }
   if (outputRows.length === 0) {
@@ -26695,7 +26810,7 @@ function resolveWindowsCmdShim(cmdPath) {
     return void 0;
   }
   try {
-    const content = readFileSync(cmdPath, "utf8");
+    const content = readFileSync2(cmdPath, "utf8");
     return parseWindowsCmdShimContent(content, dirnameForCmdShimPath(cmdPath));
   } catch {
     return void 0;

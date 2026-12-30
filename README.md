@@ -21,7 +21,7 @@
 
 ## 子代理派发升级（DSH ACP 持久会话 + 零轮询原生唤醒）
 
-- **DSH ACP 持久会话**：DeepSeek Harness 后端新增 ACP 传输（`dsh --profile acp`，移植自 `agy-powertools-mods-agent-commander`），支持流式思考/工具事件、`session/resume` 续跑、模型与推理强度配置、权限模式同步，并自动合并桌面端 profile 的模型池；默认 `auto`（优先 ACP，失败/关闭时回退现有 Headless CLI），可在侧栏「子代理」页高级选项切换 `auto / acp / headless`。
+- **DSH ACP 持久会话**：DeepSeek Harness 后端新增 ACP 传输（`dsh --profile acp`，移植自 `agy-powertools-mods-agent-commander`），支持流式思考/工具事件、`session/resume` 续跑、模型与推理强度配置、权限模式同步，并自动继承桌面端 profile 的模型池、默认模型与**默认 Agent 预设**（如 `compact-batching` 的 PTC 工具面与提示词）；默认 `auto`（优先 ACP，失败/关闭时回退现有 Headless CLI），可在侧栏「子代理」页高级选项切换 `auto / acp / headless`。
 - **零轮询原生唤醒**：移植 Powertools 唤醒状态机（`ext_wakeup.mjs` + PreToolUse 所有权绑定）。`dsh_run` / `dsh_fanout` / `dsh_wait` 在后台派发时自动武装唤醒；返回 `wakeArmed: true` 时主模型直接结束本轮，子代理完成后通过 Antigravity `agentapi send-message` 自动唤醒会话（`<SYSTEM_MESSAGE>`），再用 `dsh_wait` 一次性收口；原生推送不可用时返回 `wakeArmed: false` 与回退原因，提示改用有界等待或单个 `schedule` 定时器，禁止紧轮询。可在侧栏关闭该开关。
 - **MCP 工具面**：精简为 6 个工具——`dsh_run`（单任务派发）、`dsh_fanout`（多任务并行批次）、`dsh_wait`（等待/收口批次与任务）、`dsh_status`（任务进度或最近任务列表）、`dsh_stop`（取消任务/批次）、`dsh_info`（后端、模型池、权限上限、唤醒能力与运行中/最近 worker）；`dsh_run` 支持 `wait_ms / batch_id / notify_on_complete / wait_only`，`dsh_fanout` / `dsh_wait` 支持 `notify_on_complete`。
 - **钩子与更新器**：`hooks.json` 的 PreToolUse matcher 覆盖全部 `dsh_*` 工具并在调用前记录 owner claim（仅内存外写到配置目录 `wakeup/`，30s TTL）；更新器在存在运行中子代理或待完成唤醒批次时自动暂缓更新。

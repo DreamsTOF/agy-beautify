@@ -215,6 +215,75 @@ test('dsh-overlay: LLM overlay merges sibling profiles, strips !!js, and has a s
   assert.notEqual(res3.hash, res1.hash);
 });
 
+test('dsh-overlay: LLM overlay inherits desktop default model and agent preset composition', async () => {
+  const root = await makeTempDir('beautify-preset-overlay-');
+  const dshHome = path.join(root, 'dsh');
+  const dataDir = path.join(root, 'data');
+  const desktopDir = path.join(dshHome, 'profiles', 'desktop');
+  const bundleDir = path.join(desktopDir, 'node_modules', 'dsh-compact-batching');
+  await mkdir(bundleDir, { recursive: true });
+  await writeFile(
+    path.join(desktopDir, 'cordis.patch.yml'),
+    [
+      '- id: llm-pi-ai',
+      "  name: '@deepseek-ai/dsh-llm-pi-ai'",
+      '  config:',
+      '    providers:',
+      '      new-api:',
+      '        apiKeyEnv: NEW_API_KEY',
+      '        api: openai-completions',
+      '        baseURL: https://new-api.example/v1',
+      '        models:',
+      '          - id: group/m1',
+      '            name: group/m1',
+      '- id: agent-default-model',
+      "  name: '@deepseek-ai/dsh-agent-default-model'",
+      '  config:',
+      '    provider: new-api',
+      '    model: group/m1',
+      '- id: agent-preset-registry',
+      "  name: '@deepseek-ai/dsh-agent-preset-registry'",
+      '  config:',
+      '    default: standard',
+      '    selectedDefault: compact-batching',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  await writeFile(
+    path.join(desktopDir, 'package.json'),
+    JSON.stringify({ dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', 'dsh-compact-batching'] } } }),
+    'utf8',
+  );
+  await writeFile(path.join(bundleDir, 'index.js'), 'export function apply() {}\n', 'utf8');
+
+  const res = await buildDshLlmOverlay({ dataDir, dshHome });
+  assert.ok(res.overlayPath);
+  const raw = await readFile(res.overlayPath, 'utf8');
+  assert.equal(raw.includes('!!js'), false);
+  const rows = yaml.load(raw);
+  const ids = rows.map((row) => row.id).filter(Boolean);
+  assert.deepEqual(ids.slice(0, 2), ['llm-pi-ai', 'agent-default-model']);
+  assert.ok(ids.includes('agent-preset-registry'));
+  assert.ok(ids.includes('ptc-runtime'));
+  assert.ok(ids.includes('tool-registry-native'));
+  assert.ok(ids.includes('tool-registry-ptc'));
+  const inserted = rows
+    .filter((row) => Array.isArray(row.insert))
+    .flatMap((row) => row.insert);
+  const presetRow = inserted.find((row) => row.id === 'dsh-compact-batching');
+  assert.ok(presetRow?.name.startsWith('file:'));
+  const bridgeRow = inserted.find((row) => row.id === 'agy-dsh-preset-bridge');
+  assert.ok(bridgeRow?.name.startsWith('file:'));
+  const bridgeText = await readFile(new URL(bridgeRow.name), 'utf8');
+  assert.match(bridgeText, /const presetId = "compact-batching";/);
+  assert.equal(existsSync(path.join(dataDir, 'dsh-preset-bridge.mjs')), true);
+  const registryRow = rows.find((row) => row.id === 'agent-preset-registry');
+  assert.equal(registryRow?.config?.selectedDefault, 'compact-batching');
+  const presetToolRow = rows.find((row) => row.id === 'tool-registry-native');
+  assert.equal(presetToolRow?.disabled, true);
+});
+
 test('dsh-overlay: LLM overlay returns the empty result when no sibling rows exist', async () => {
   const root = await makeTempDir('beautify-llm-overlay-empty-');
   const res = await buildDshLlmOverlay({
