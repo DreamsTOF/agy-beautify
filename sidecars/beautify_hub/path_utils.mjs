@@ -1,9 +1,8 @@
-import { spawn, spawnSync } from 'node:child_process';
-import { accessSync, constants as fsConstants, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-
+import { spawn, spawnSync } from "node:child_process";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import { homedir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 function safeDecode(text) {
   try {
     return decodeURIComponent(text);
@@ -11,87 +10,83 @@ function safeDecode(text) {
     return text;
   }
 }
-
 function normalizeWinDrive(p) {
-  return p.replace(/^[a-z]:/, ch => ch.toUpperCase());
+  return p.replace(/^[a-z]:/, (ch) => ch.toUpperCase());
 }
-
-export function stripLocationSuffix(raw) {
-  let value = String(raw ?? '').trim();
-  value = value.replace(/#L?\d+(?:-L?\d+)?$/i, '');
+function stripLocationSuffix(raw) {
+  let value = String(raw ?? "").trim();
+  value = value.replace(/#L?\d+(?:-L?\d+)?$/i, "");
   const winDrive = /^[A-Za-z]:/.test(value);
   const body = winDrive ? value.slice(2) : value;
-  const cleanedBody = body.replace(/:(\d+)(?::(\d+))?$/, '');
-  return (winDrive ? value.slice(0, 2) : '') + cleanedBody;
+  const cleanedBody = body.replace(/:(\d+)(?::(\d+))?$/, "");
+  return (winDrive ? value.slice(0, 2) : "") + cleanedBody;
 }
-
-export function uriOrPathToLocal(raw, { platform = process.platform, home = homedir(), existsCheck = null } = {}) {
-  if (typeof raw !== 'string') return '';
-  let value = raw.trim().replace(/^["'`]+|["'`]+$/g, '');
-  if (!value) return '';
+function uriOrPathToLocal(raw, { platform = process.platform, home = homedir(), existsCheck = null } = {}) {
+  if (typeof raw !== "string") return "";
+  let value = raw.trim().replace(/^["'`]+|["'`]+$/g, "");
+  if (!value) return "";
   if (/^(?:https?|mailto|javascript|data|blob|sidecar|customization|plugin|conversation):/i.test(value)) {
-    return '';
+    return "";
   }
-
-  const p = platform === 'win32' ? path.win32 : path.posix;
-
+  const p = platform === "win32" ? path.win32 : path.posix;
   if (/^file:\//i.test(value)) {
-    const hashIdx = value.indexOf('#');
+    const hashIdx = value.indexOf("#");
     if (hashIdx !== -1) value = value.slice(0, hashIdx);
-    const queryIdx = value.indexOf('?');
+    const queryIdx = value.indexOf("?");
     if (queryIdx !== -1) value = value.slice(0, queryIdx);
-    if (platform === 'win32') {
+    if (platform === "win32") {
       try {
         value = fileURLToPath(value);
       } catch {
-        let rest = value.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^file:/i, '');
+        let rest = value.replace(/^file:\/\/(?:localhost)?/i, "").replace(/^file:/i, "");
         rest = safeDecode(rest);
         if (/^\/[A-Za-z]:/.test(rest)) rest = rest.slice(1);
-        else if (!rest.startsWith('/') && rest.includes('/')) rest = '\\\\' + rest;
-        value = rest.replace(/\//g, '\\');
+        else if (!rest.startsWith("/") && rest.includes("/")) rest = "\\\\" + rest;
+        value = rest.replace(/\//g, "\\");
       }
       return normalizeWinDrive(p.normalize(stripLocationSuffix(value)));
     }
     try {
       value = fileURLToPath(value);
     } catch {
-      value = safeDecode(value.replace(/^file:\/\/(?:localhost)?/i, '').replace(/^file:/i, ''));
+      value = safeDecode(value.replace(/^file:\/\/(?:localhost)?/i, "").replace(/^file:/i, ""));
     }
     return p.normalize(stripLocationSuffix(value));
   }
-
-  if (value === '~' || value.startsWith('~/') || value.startsWith('~\\')) {
+  if (value === "~" || value.startsWith("~/") || value.startsWith("~\\")) {
     value = p.join(home, value.slice(2));
   }
-
-  const rawCandidate = value.replace(/#L?\d+(?:-L?\d+)?$/i, '');
-  const canKeepRaw = typeof existsCheck === 'function' && existsCheck(rawCandidate);
+  const rawCandidate = value.replace(/#L?\d+(?:-L?\d+)?$/i, "");
+  const canKeepRaw = typeof existsCheck === "function" && existsCheck(rawCandidate);
   const stripped = canKeepRaw ? rawCandidate : stripLocationSuffix(value);
-
-  if (platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(stripped)) {
+  if (platform === "win32" && /^\/[A-Za-z]:[\\/]/.test(stripped)) {
     return normalizeWinDrive(path.win32.normalize(stripped.slice(1)));
   }
   if (/^[A-Za-z]:[\\/]/.test(stripped) || /^\\\\[^\\]/.test(stripped)) {
     return normalizeWinDrive(path.win32.normalize(stripped));
   }
-  if (stripped.startsWith('/')) {
+  if (stripped.startsWith("/")) {
     return path.posix.normalize(stripped);
   }
-  return '';
+  return "";
 }
-
-export function resolveRevealTarget(raw, { platform = process.platform, home = homedir(), statImpl = statSync } = {}) {
-  const existsCheck = p => {
-    try { statImpl(p); return true; } catch { return false; }
+function resolveRevealTarget(raw, { platform = process.platform, home = homedir(), statImpl = statSync } = {}) {
+  const existsCheck = (p2) => {
+    try {
+      statImpl(p2);
+      return true;
+    } catch {
+      return false;
+    }
   };
   const localPath = uriOrPathToLocal(raw, { platform, home, existsCheck });
   if (!localPath) {
-    return { ok: false, exists: false, localPath: '', error: '无法识别有效的本地文件路径' };
+    return { ok: false, exists: false, localPath: "", error: "\u65E0\u6CD5\u8BC6\u522B\u6709\u6548\u7684\u672C\u5730\u6587\u4EF6\u8DEF\u5F84" };
   }
-  const p = (platform === 'win32' || /^[A-Za-z]:|^\\\\/.test(localPath)) ? path.win32 : path.posix;
+  const p = platform === "win32" || /^[A-Za-z]:|^\\\\/.test(localPath) ? path.win32 : path.posix;
   try {
     const st = statImpl(localPath);
-    const isDirectory = typeof st?.isDirectory === 'function' ? st.isDirectory() : false;
+    const isDirectory = typeof st?.isDirectory === "function" ? st.isDirectory() : false;
     return {
       ok: true,
       exists: true,
@@ -99,14 +94,14 @@ export function resolveRevealTarget(raw, { platform = process.platform, home = h
       fallback: false,
       localPath,
       targetPath: localPath,
-      folderPath: isDirectory ? localPath : p.dirname(localPath),
+      folderPath: isDirectory ? localPath : p.dirname(localPath)
     };
   } catch {
     let cur = p.dirname(localPath);
     while (cur) {
       try {
         const st = statImpl(cur);
-        const isDirectory = typeof st?.isDirectory === 'function' ? st.isDirectory() : true;
+        const isDirectory = typeof st?.isDirectory === "function" ? st.isDirectory() : true;
         const folderPath = isDirectory ? cur : p.dirname(cur);
         return {
           ok: true,
@@ -115,7 +110,7 @@ export function resolveRevealTarget(raw, { platform = process.platform, home = h
           fallback: true,
           localPath,
           targetPath: folderPath,
-          folderPath,
+          folderPath
         };
       } catch {
         const next = p.dirname(cur);
@@ -123,91 +118,83 @@ export function resolveRevealTarget(raw, { platform = process.platform, home = h
         cur = next;
       }
     }
-    return { ok: false, exists: false, localPath, error: `路径不存在: ${localPath}` };
+    return { ok: false, exists: false, localPath, error: `\u8DEF\u5F84\u4E0D\u5B58\u5728: ${localPath}` };
   }
 }
-
-export function buildExplorerSelectArgs(targetPath) {
-  return [`/select,"${String(targetPath).replace(/"/g, '')}"`];
+function buildExplorerSelectArgs(targetPath) {
+  return [`/select,"${String(targetPath).replace(/"/g, "")}"`];
 }
-
-export function spawnDetached(command, args, options = {}) {
-  const child = spawn(command, args, { detached: true, stdio: 'ignore', ...options });
+function spawnDetached(command, args, options = {}) {
+  const child = spawn(command, args, { detached: true, stdio: "ignore", ...options });
   child.unref();
   return child;
 }
-
 function commandExistsOnLinux(cmd, checkImpl = null, env = process.env) {
-  if (typeof checkImpl === 'function') return Boolean(checkImpl(cmd));
+  if (typeof checkImpl === "function") return Boolean(checkImpl(cmd));
   if (!cmd) return false;
-  const dirs = String(env?.PATH || '/usr/local/bin:/usr/bin:/bin').split(':').filter(Boolean);
+  const dirs = String(env?.PATH || "/usr/local/bin:/usr/bin:/bin").split(":").filter(Boolean);
   for (const dir of dirs) {
     try {
       const full = path.posix.join(dir, cmd);
       accessSync(full, fsConstants.X_OK);
       if (statSync(full).isFile()) return true;
-    } catch {}
+    } catch {
+    }
   }
   return false;
 }
-
-export function posixPathToFileUrl(posixPath) {
-  const norm = String(posixPath || '').replace(/\\/g, '/');
-  const encoded = norm
-    .split('/')
-    .map(seg => encodeURIComponent(seg))
-    .join('/');
-  return 'file://' + (encoded.startsWith('/') ? encoded : '/' + encoded);
+function posixPathToFileUrl(posixPath) {
+  const norm = String(posixPath || "").replace(/\\/g, "/");
+  const encoded = norm.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+  return "file://" + (encoded.startsWith("/") ? encoded : "/" + encoded);
 }
-
-export function buildLinuxRevealCommand(resolved, { hasCommand = null, env = process.env, skipDbus = false } = {}) {
-  const canUse = cmd => commandExistsOnLinux(cmd, hasCommand);
+function buildLinuxRevealCommand(resolved, { hasCommand = null, env = process.env, skipDbus = false } = {}) {
+  const canUse = (cmd) => commandExistsOnLinux(cmd, hasCommand);
   const hasDbusSession = Boolean(env && env.DBUS_SESSION_BUS_ADDRESS);
-  if (!skipDbus && !resolved.isDirectory && hasDbusSession && canUse('dbus-send')) {
+  if (!skipDbus && !resolved.isDirectory && hasDbusSession && canUse("dbus-send")) {
     const fileUrl = posixPathToFileUrl(resolved.targetPath);
     return {
-      command: 'dbus-send',
+      command: "dbus-send",
       args: [
-        '--session',
-        '--dest=org.freedesktop.FileManager1',
-        '--type=method_call',
-        '/org/freedesktop/FileManager1',
-        'org.freedesktop.FileManager1.ShowItems',
+        "--session",
+        "--dest=org.freedesktop.FileManager1",
+        "--type=method_call",
+        "/org/freedesktop/FileManager1",
+        "org.freedesktop.FileManager1.ShowItems",
         `array:string:${fileUrl}`,
-        'string:',
-      ],
+        "string:"
+      ]
     };
   }
   if (!resolved.isDirectory) {
-    if (canUse('dolphin')) return { command: 'dolphin', args: ['--select', resolved.targetPath] };
-    if (canUse('nautilus')) return { command: 'nautilus', args: ['--select', resolved.targetPath] };
-    if (canUse('nemo')) return { command: 'nemo', args: [resolved.targetPath] };
-    if (canUse('caja')) return { command: 'caja', args: ['--select', resolved.targetPath] };
+    if (canUse("dolphin")) return { command: "dolphin", args: ["--select", resolved.targetPath] };
+    if (canUse("nautilus")) return { command: "nautilus", args: ["--select", resolved.targetPath] };
+    if (canUse("nemo")) return { command: "nemo", args: [resolved.targetPath] };
+    if (canUse("caja")) return { command: "caja", args: ["--select", resolved.targetPath] };
   }
-  if (canUse('thunar')) return { command: 'thunar', args: [resolved.folderPath] };
-  return { command: 'xdg-open', args: [resolved.folderPath] };
+  if (canUse("thunar")) return { command: "thunar", args: [resolved.folderPath] };
+  return { command: "xdg-open", args: [resolved.folderPath] };
 }
-
-export function buildLinuxTerminalCommand(folderPath, { hasCommand = null, env = process.env } = {}) {
-  const canUse = cmd => commandExistsOnLinux(cmd, hasCommand, env);
-  const userTerm = String(env?.TERMINAL || '').trim();
+function buildLinuxTerminalCommand(folderPath, { hasCommand = null, env = process.env } = {}) {
+  const canUse = (cmd) => commandExistsOnLinux(cmd, hasCommand, env);
+  const userTerm = String(env?.TERMINAL || "").trim();
   const candidates = [
-    ['gnome-terminal', ['--working-directory', folderPath]],
-    ['kgx', ['--working-directory', folderPath]],
-    ['ptyxis', ['--working-directory', folderPath]],
-    ['konsole', ['--workdir', folderPath]],
-    ['xfce4-terminal', ['--working-directory', folderPath]],
-    ['tilix', ['--working-directory', folderPath]],
-    ['mate-terminal', ['--working-directory', folderPath]],
-    ['alacritty', ['--working-directory', folderPath]],
-    ['kitty', ['--directory', folderPath]],
-    ['wezterm', ['start', '--cwd', folderPath]],
-    ['ghostty', [`--working-directory=${folderPath}`]],
-    ['foot', ['--working-directory', folderPath]],
-    ['terminator', ['--working-directory', folderPath]],
-    ['lxterminal', ['--working-directory=' + folderPath]],
-    ['xterm', ['-e', `cd "${String(folderPath).replace(/"/g, '\\"')}" && exec "\${SHELL:-/bin/bash}"`]],
-    ['x-terminal-emulator', []],
+    ["gnome-terminal", ["--working-directory", folderPath]],
+    ["kgx", ["--working-directory", folderPath]],
+    ["ptyxis", ["--working-directory", folderPath]],
+    ["konsole", ["--workdir", folderPath]],
+    ["xfce4-terminal", ["--working-directory", folderPath]],
+    ["tilix", ["--working-directory", folderPath]],
+    ["mate-terminal", ["--working-directory", folderPath]],
+    ["alacritty", ["--working-directory", folderPath]],
+    ["kitty", ["--directory", folderPath]],
+    ["wezterm", ["start", "--cwd", folderPath]],
+    ["ghostty", [`--working-directory=${folderPath}`]],
+    ["foot", ["--working-directory", folderPath]],
+    ["terminator", ["--working-directory", folderPath]],
+    ["lxterminal", ["--working-directory=" + folderPath]],
+    ["xterm", ["-e", `cd "${String(folderPath).replace(/"/g, '\\"')}" && exec "\${SHELL:-/bin/bash}"`]],
+    ["x-terminal-emulator", []]
   ];
   if (userTerm) {
     const base = path.posix.basename(userTerm);
@@ -218,36 +205,35 @@ export function buildLinuxTerminalCommand(folderPath, { hasCommand = null, env =
   for (const [cmd, args] of candidates) {
     if (canUse(cmd)) return { command: cmd, args };
   }
-  return { command: 'x-terminal-emulator', args: [] };
+  return { command: "x-terminal-emulator", args: [] };
 }
-
-export function revealInFileManager(raw, { platform = process.platform, statImpl = statSync, spawnImpl = spawnDetached, hasCommand = null, env = process.env } = {}) {
+function revealInFileManager(raw, { platform = process.platform, statImpl = statSync, spawnImpl = spawnDetached, hasCommand = null, env = process.env } = {}) {
   const resolved = resolveRevealTarget(raw, { platform, statImpl });
   if (!resolved.ok) return resolved;
-  if (platform === 'win32') {
+  if (platform === "win32") {
     if (resolved.isDirectory) {
-      spawnImpl('explorer.exe', [resolved.folderPath], { windowsHide: false });
+      spawnImpl("explorer.exe", [resolved.folderPath], { windowsHide: false });
     } else {
-      spawnImpl('explorer.exe', buildExplorerSelectArgs(resolved.targetPath), {
+      spawnImpl("explorer.exe", buildExplorerSelectArgs(resolved.targetPath), {
         windowsHide: false,
-        windowsVerbatimArguments: true,
+        windowsVerbatimArguments: true
       });
     }
     return resolved;
   }
-  if (platform === 'darwin') {
-    spawnImpl('open', resolved.isDirectory ? [resolved.folderPath] : ['-R', resolved.targetPath]);
+  if (platform === "darwin") {
+    spawnImpl("open", resolved.isDirectory ? [resolved.folderPath] : ["-R", resolved.targetPath]);
     return resolved;
   }
   const cmd = buildLinuxRevealCommand(resolved, { hasCommand, env });
-  // On live Linux, verify D-Bus FileManager1 actually succeeds; if WM lacks FileManager1 (e.g. Sway/i3/XFCE), seamlessly fall back
-  if (cmd.command === 'dbus-send' && spawnImpl === spawnDetached) {
+  if (cmd.command === "dbus-send" && spawnImpl === spawnDetached) {
     try {
       const checkArgs = [...cmd.args];
-      checkArgs.splice(1, 0, '--print-reply');
-      const res = spawnSync('dbus-send', checkArgs, { stdio: 'ignore', timeout: 1800 });
+      checkArgs.splice(1, 0, "--print-reply");
+      const res = spawnSync("dbus-send", checkArgs, { stdio: "ignore", timeout: 1800 });
       if (res.status === 0) return resolved;
-    } catch {}
+    } catch {
+    }
     const fb = buildLinuxRevealCommand(resolved, { hasCommand, env, skipDbus: true });
     spawnImpl(fb.command, fb.args);
     return resolved;
@@ -255,40 +241,51 @@ export function revealInFileManager(raw, { platform = process.platform, statImpl
   spawnImpl(cmd.command, cmd.args);
   return resolved;
 }
-
-export function openTargetWithDefaultApp(raw, { platform = process.platform, statImpl = statSync, spawnImpl = spawnDetached } = {}) {
+function openTargetWithDefaultApp(raw, { platform = process.platform, statImpl = statSync, spawnImpl = spawnDetached } = {}) {
   const resolved = resolveRevealTarget(raw, { platform, statImpl });
   if (!resolved.ok) return resolved;
-  if (platform === 'win32') {
-    spawnImpl('explorer.exe', [resolved.targetPath], { windowsHide: false });
+  if (platform === "win32") {
+    spawnImpl("explorer.exe", [resolved.targetPath], { windowsHide: false });
     return resolved;
   }
-  if (platform === 'darwin') {
-    spawnImpl('open', [resolved.targetPath]);
+  if (platform === "darwin") {
+    spawnImpl("open", [resolved.targetPath]);
     return resolved;
   }
-  spawnImpl('xdg-open', [resolved.targetPath]);
+  spawnImpl("xdg-open", [resolved.targetPath]);
   return resolved;
 }
-
-export function openTerminalInFolder(raw, { platform = process.platform, statImpl = statSync, spawnImpl = spawnDetached, hasCommand = null } = {}) {
+function openTerminalInFolder(raw, { platform = process.platform, statImpl = statSync, spawnImpl = spawnDetached, hasCommand = null } = {}) {
   const resolved = resolveRevealTarget(raw, { platform, statImpl });
   if (!resolved.ok) return resolved;
-  if (platform === 'win32') {
+  if (platform === "win32") {
     const escaped = resolved.folderPath.replace(/'/g, "''");
-    const psExe = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    const psExe = path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
     try {
-      spawnImpl('wt.exe', ['-d', resolved.folderPath], { windowsHide: false });
+      spawnImpl("wt.exe", ["-d", resolved.folderPath], { windowsHide: false });
     } catch {
-      spawnImpl(psExe, ['-NoExit', '-Command', `Set-Location -LiteralPath '${escaped}'`], { windowsHide: false });
+      spawnImpl(psExe, ["-NoExit", "-Command", `Set-Location -LiteralPath '${escaped}'`], { windowsHide: false });
     }
     return resolved;
   }
-  if (platform === 'darwin') {
-    spawnImpl('open', ['-a', 'Terminal', resolved.folderPath]);
+  if (platform === "darwin") {
+    spawnImpl("open", ["-a", "Terminal", resolved.folderPath]);
     return resolved;
   }
   const cmd = buildLinuxTerminalCommand(resolved.folderPath, { hasCommand });
   spawnImpl(cmd.command, cmd.args, { cwd: resolved.folderPath });
   return resolved;
 }
+export {
+  buildExplorerSelectArgs,
+  buildLinuxRevealCommand,
+  buildLinuxTerminalCommand,
+  openTargetWithDefaultApp,
+  openTerminalInFolder,
+  posixPathToFileUrl,
+  resolveRevealTarget,
+  revealInFileManager,
+  spawnDetached,
+  stripLocationSuffix,
+  uriOrPathToLocal
+};
